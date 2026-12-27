@@ -137,7 +137,7 @@ Which connection a statement gets is not known, so what is set for a connection,
 type Database
     = Shared News Pool
     -- Its connection, how deep it is in others, and whether there is one in it.
-    | Inside News Seat Int (Cell Bool)
+    | Inside News Seat Int (Cell (Maybe (Cell ())))
 
 
 {-| Connect to a database, and close all connections at the end, whatever happens. One is opened at once, so that a wrong password is found
@@ -422,7 +422,7 @@ closed seat left =
         rest <- Cell.read left
         case rest of
             Just { portal } ->
-                Pool.talk seat (Wire.closePortal portal) |> Task.onError (\_ -> Task.succeed ())
+                Pool.talk seat (Wire.closePortal portal) |> atMost
 
             Nothing ->
                 Task.succeed ()
@@ -516,39 +516,57 @@ transaction failure use database =
                 (\seat ->
                     do
                         failing (scripted seat "begin")
-                        inner <- Cell.new False
+                        inner <- Cell.new Nothing
                         a <- use (Inside news seat 1 inner)
                         failing (committed seat)
                         Task.succeed a
                 )
 
         Inside news seat depth taken ->
-            Task.bracket (alone taken |> Task.mapError (errorOf "" >> failure))
-                (\_ -> Cell.update (\_ -> ( False, () )) taken)
-                (\_ -> nested failure (\inner -> use (Inside news seat (depth + 1) inner)) seat ("nuni_" ++ String.fromInt depth))
+            alone (errorOf "" >> failure)
+                taken
+                (nested failure (\inner -> use (Inside news seat (depth + 1) inner)) seat ("nuni_" ++ String.fromInt depth))
 
 
-{-| Two at once would undo and keep what the other did.
+{-| Two at once would undo and keep what the other did. The turn is noted under a cell of one's own, so that a task that is cancelled while it waits
+for it, or just as it gets it, leaves nothing behind.
 -}
-alone : Cell Bool -> Task Trouble ()
-alone taken =
-    do
-        got <-
-            Task.timeout Pool.patience
-                (Cell.wait
-                    (\isTaken ->
-                        if isTaken then
-                            Nothing
+alone : (Trouble -> x) -> Cell (Maybe (Cell ())) -> Task x a -> Task x a
+alone failure taken task =
+    Task.bracket (Cell.new ())
+        (\me ->
+            Cell.update
+                (\who ->
+                    ( if who == Just me then
+                        Nothing
 
-                        else
-                            Just ( True, () )
+                      else
+                        who
+                    , ()
                     )
-                    taken
                 )
-        Result.fromMaybe NoneFree got |> Task.fromResult
+                taken
+        )
+        (\me ->
+            do
+                got <-
+                    Task.timeout Pool.patience
+                        (Cell.wait
+                            (\who ->
+                                if who == Nothing then
+                                    Just ( Just me, () )
+
+                                else
+                                    Nothing
+                            )
+                            taken
+                        )
+                Result.fromMaybe (failure NoneFree) got |> Task.fromResult
+                task
+        )
 
 
-nested : (Error -> x) -> (Cell Bool -> Task x a) -> Seat -> String -> Task x a
+nested : (Error -> x) -> (Cell (Maybe (Cell ())) -> Task x a) -> Seat -> String -> Task x a
 nested failure use seat name =
     let
         failing =
@@ -568,7 +586,7 @@ nested failure use seat name =
             )
             (\kept ->
                 do
-                    inner <- Cell.new False
+                    inner <- Cell.new Nothing
                     a <- use inner
                     failing (scripted seat ("release savepoint " ++ name))
                     Cell.update (\_ -> ( True, a )) kept
@@ -579,8 +597,14 @@ nested failure use seat name =
 -}
 back : Seat -> String -> Task x ()
 back seat name =
-    scripted seat ("rollback to savepoint " ++ name ++ "; release savepoint " ++ name)
-        |> Task.onError (\_ -> Task.succeed ())
+    scripted seat ("rollback to savepoint " ++ name ++ "; release savepoint " ++ name) |> atMost
+
+
+{-| What is done at the end of something, and so cannot be cancelled. If the server does not answer in time, the connection is given up.
+-}
+atMost : Task Trouble () -> Task x ()
+atMost task =
+    Task.timeout Pool.patience task |> Task.attempt |> Task.map (\_ -> ())
 
 
 scripted : Seat -> String -> Task Trouble ()

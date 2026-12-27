@@ -94,7 +94,12 @@ fromUrl url =
             Url.path url |> String.dropLeft 1
     in
     do
-        known (List.map Tuple.first (Url.query url))
+        if String.contains "@" name then
+            Err ("the database's name has an @. " ++ encoded)
+
+        else
+            Ok ()
+        known (Url.query url)
         secure <- isSecure host (Url.queryValue "sslmode" url)
         isBinding secure (Url.queryValue "channel_binding" url)
         database <- Url.percentDecode name |> Result.fromMaybe "the database's name cannot be read"
@@ -126,14 +131,25 @@ isBinding secure wanted =
         Err "channel_binding is `require` with TLS, or `prefer` or `disable`"
 
 
-known : List String -> Result String ()
-known names =
-    case List.find (\name -> not (List.member name [ "sslmode", "host", "application_name", "channel_binding" ])) names of
-        Just name ->
-            Err ("the database's address has a setting that is not known here: " ++ name)
+{-| With an @ after it, what looks like a setting may be a part of the password, and is not quoted.
+-}
+known : List ( String, String ) -> Result String ()
+known settings =
+    case List.find (\( name, _ ) -> not (List.member name [ "sslmode", "host", "application_name", "channel_binding" ])) settings of
+        Just ( name, value ) ->
+            if String.contains "@" (name ++ value) then
+                Err ("the database's address has a setting that is not known here. " ++ encoded)
+
+            else
+                Err ("the database's address has a setting that is not known here: " ++ name)
 
         Nothing ->
             Ok ()
+
+
+encoded : String
+encoded =
+    "In a password, / ? # and @ are written as %2F %3F %23 and %40"
 
 
 isSecure : String -> Maybe String -> Result String Bool

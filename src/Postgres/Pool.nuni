@@ -319,13 +319,25 @@ over =
     Cut "this transaction or stream is over"
 
 
-{-| Another connection for one that does not work any more. It is not interrupted, as the seat would be lost in between.
+{-| Another connection for one that does not work any more. Those that nobody has used for as long are closed too: each would have to be waited for in
+turn. It is not interrupted, as the seat would be lost in between.
 -}
 exchange : Pool -> Seat -> Task x ()
-exchange pool seat =
+exchange ((Pool { line }) as pool) seat =
     Task.succeed ()
         |> Task.finally
             (do
+                alike <-
+                    Cell.update
+                        (\before ->
+                            let
+                                ( doubtful, fresh ) =
+                                    List.partition (\session -> Duration.elapsed session.used > doubt) before.free
+                            in
+                            ( { before | free = fresh }, doubtful )
+                        )
+                        line
+                Task.forEach (\session -> end Close session.ending) alike
                 old <- Cell.update (\state -> ( Waiting, state )) seat
                 case old of
                     Gone _ _ ending ->

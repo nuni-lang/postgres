@@ -158,7 +158,7 @@ addresses =
         , refused "no address" "db"
         , test "an error does not tell the password" <|
             \_ ->
-                [ "postgres://a:hunter2@db/x?ssl=no", "postgres://a:hunter2@d b/x", "mysql://a:hunter2@db/x" ]
+                [ "postgres://a:12/hunter2@db/x", "postgres://a:12?hunter2=x@db/x", "postgres://a:hunter2@db/x?ssl=no", "postgres://a:hunter2@d b/x", "mysql://a:hunter2@db/x" ]
                     |> List.filterMap
                         (\address ->
                             case Settings.fromString address of
@@ -169,7 +169,7 @@ addresses =
                                     Nothing
                         )
                     |> List.map (String.contains "hunter2")
-                    |> Expect.equal [ False, False, False ]
+                    |> Expect.equal [ False, False, False, False, False ]
         ]
 
 
