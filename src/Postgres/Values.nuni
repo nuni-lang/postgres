@@ -3,7 +3,7 @@ module Postgres.Values exposing (Value(..), chosen, fieldsOf, text)
 {-| What a program gives a statement, and how PostgreSQL wants it written.
 -}
 
-import Bytes exposing (Bytes)
+import Bytes
 import Codec exposing (Encode, Writer(..))
 import Json.Encode as Encode
 import Postgres.Names as Names

@@ -23,7 +23,7 @@ import Postgres.Rows as Rows exposing (Header)
 import Postgres.Scram as Scram
 import Postgres.Settings exposing (Place(..), Settings)
 import Postgres.Values as Values exposing (Value)
-import Queue
+import Channel
 import Random
 import Sink
 import Stream
@@ -179,7 +179,7 @@ missing bytes =
 
 send : Tcp.Connection -> Bytes -> Task Trouble ()
 send wire bytes =
-    Sink.write bytes wire.output |> Task.mapError (Stream.errorToString >> Cut)
+    Sink.write bytes (Tcp.output wire) |> Task.mapError (Stream.errorToString >> Cut)
 
 
 {-| At least so many bytes more, behind those that are there.
@@ -189,7 +189,7 @@ more wire least before =
     let
         gather needed pieces =
             do
-                piece <- Stream.first wire.input |> Task.mapError (Stream.errorToString >> Cut)
+                piece <- Stream.first (Tcp.input wire) |> Task.mapError (Stream.errorToString >> Cut)
                 case piece of
                     Just bytes ->
                         if Bytes.width bytes >= needed then
@@ -858,8 +858,8 @@ late =
 forever : Task x a
 forever =
     do
-        never <- Queue.new 1
-        Queue.take never
+        never <- Channel.new 1
+        Channel.receive never
 
 
 loggedIn : Settings -> (Session -> Task Trouble a) -> Task Trouble a
@@ -1035,5 +1035,5 @@ cancel settings key =
             do
                 send wire (Bytes.concat [ int32 (8 + Bytes.width key), int32 80877102, key ])
                 -- The server closes it when it has passed that on.
-                Stream.fold (\_ _ -> ()) () wire.input |> Task.onError (\_ -> Task.succeed ())
+                Stream.fold (\_ _ -> ()) () (Tcp.input wire) |> Task.onError (\_ -> Task.succeed ())
         )

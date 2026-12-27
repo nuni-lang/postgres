@@ -10,7 +10,7 @@ import Bytes exposing (Bytes)
 -}
 bare : String -> String
 bare name =
-    String.filter Char.isAlphaNum name |> String.toLower
+    String.filter (\c -> Char.isAlphaNum c || c > '~') name |> String.toLower
 
 
 {-| The statement with numbers, and the names in the order of those. What is in a string, a quoted name or a comment is left as it is.
