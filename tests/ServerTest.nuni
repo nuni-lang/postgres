@@ -243,8 +243,46 @@ statements address =
             \database ->
                 do
                     result <- Task.attempt (Postgres.execute "copy copied from stdin" {} database)
+                    out <- Task.attempt (Postgres.execute "copy (select 7) to stdout" {} database)
                     after <- said (one database)
-                    Task.succeed (Expect.equal ( Nothing, Just 1 ) ( Result.toMaybe result, after ))
+                    Task.succeed (Expect.equal ( Nothing, Nothing, Just 1 ) ( Result.toMaybe result, Result.toMaybe out, after ))
+    , task "what may be tried again, and what not" <|
+        with address 1 <|
+            \database ->
+                let
+                    raise code =
+                        Task.attempt (Postgres.query ("do $$ begin raise exception 'x' using errcode = '" ++ code ++ "'; end $$") {} database)
+                            |> Task.map
+                                (\result ->
+                                    case result of
+                                        Err (Repeat _) ->
+                                            "repeat"
+
+                                        Err (Lost _) ->
+                                            "lost"
+
+                                        Err (Conflict conflict) ->
+                                            conflict.code
+
+                                        Err (Failed failed) ->
+                                            failed.code
+
+                                        Err error ->
+                                            Postgres.errorToString error
+
+                                        Ok all ->
+                                            String.fromInt (List.length (List.map (max ()) all))
+                                )
+                in
+                do
+                    all <- List.map raise [ "40001", "40P01", "40003", "40002", "23503" ] |> Task.sequence
+                    Task.succeed (Expect.equal [ "repeat", "repeat", "lost", "40002", "23503" ] all)
+    , task "after the end" <|
+        do
+            database <- with address 1 Task.succeed
+            asked <- Task.attempt (one database)
+            heard <- Task.attempt (Postgres.listen "x" database |> Stream.first)
+            Task.succeed (Expect.equal ( Nothing, Err (NotConnected "it was closed, as the task of withDatabase has ended") ) ( Result.toMaybe asked, heard ))
     ]
 
 
@@ -278,6 +316,28 @@ transactions address =
                     insert "t_inside" 4 outer
             )
         ) [ 1, 3, 4 ]
+    , undone "several inside at once" "t_beside"
+        (Postgres.transaction identity
+            (\outer ->
+                let
+                    beside n =
+                        Postgres.transaction identity
+                            (\inner ->
+                                do
+                                    _ <- insert "t_beside" n inner
+                                    Task.sleep (Duration.milliseconds 5)
+                                    if modBy 2 n == 0 then
+                                        Task.fail Busy
+
+                                    else
+                                        insert "t_beside" (n + 100) inner
+                            )
+                            outer
+                            |> Task.attempt
+                in
+                Task.concurrent (List.map beside (List.range 1 6))
+            )
+        ) [ 1, 3, 5, 101, 103, 105 ]
     , undone "one inside that is cancelled" "t_nested"
         (Postgres.transaction identity
             (\outer ->
@@ -338,6 +398,21 @@ streams address =
                     a <- said (Stream.toList (series 500 database))
                     b <- said (Stream.toList (series 0 database))
                     Task.succeed (Expect.equal ( 500, 0 ) ( List.length a, List.length b ))
+    , task "one in a transaction that is not read to its end leaves nothing" <|
+        with address 1 <|
+            \database ->
+                do
+                    left <-
+                        said <|
+                            Postgres.transaction identity
+                                (\inner ->
+                                    do
+                                        _ <- Stream.first (series 100000 inner)
+                                        _ <- Stream.first (series 100000 inner)
+                                        countOf "select count(*) from pg_cursors where name <> ''" inner
+                                )
+                                database
+                    Task.succeed (Expect.equal (Just 0) left)
     , task "one that is not read to its end gives its connection back" <|
         with address 1 <|
             \database ->

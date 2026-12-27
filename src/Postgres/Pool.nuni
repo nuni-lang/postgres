@@ -1,4 +1,4 @@
-module Postgres.Pool exposing (Pool, Seat, await, borrow, enter, leave, open, status, talk)
+module Postgres.Pool exposing (Pool, Seat, await, borrow, enter, leave, open, patience, status, talk)
 
 {-| The connections to a database, and who has which. Nothing outside of this module knows how they are shared, so that this can change.
 

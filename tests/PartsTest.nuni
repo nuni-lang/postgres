@@ -88,6 +88,12 @@ values =
         , is "bytes" 17 (Bytes.fromList [ 0, 255 ]) (Just "\\x00ff")
         , is "bytes in a list" 1001 [ Bytes.fromList [ 1 ] ] (Just "{\"\\\\x01\"}")
         , test "a name with _ finds a field" <| \_ -> chosen [ "user_id", "name" ] |> Expect.equal (Ok 2)
+        , test "the one of just this name" <|
+            \_ -> Values.fieldsOf { userId = 1, user_id = 2 } |> Result.andThen (Values.chosen [ "user_id", "userId" ]) |> Expect.equal (Ok [ Values.Whole 2, Values.Whole 1 ])
+        , test "two that it could be" <|
+            \_ -> Values.fieldsOf { userId = 1, user_id = 2 } |> Result.andThen (Values.chosen [ "userid" ]) |> Expect.equal (Err "several values could be meant by :userid")
+        , test "a text is no bytes" <| \_ -> written 17 "test" |> Expect.equal (Err "a bytea needs Bytes, not a String")
+        , is "bytes as JSON" 3802 (Bytes.fromList [ 1 ]) (Just "\"AQ==\"")
         , test "one is missing" <| \_ -> chosen [ "user_id", "name", "at" ] |> Expect.equal (Err "there is no value for :at")
         , test "one is too much" <| \_ -> chosen [ "name" ] |> Expect.equal (Err "the statement has no :userId")
         , test "no record" <| \_ -> Values.fieldsOf 5 |> Result.toMaybe |> Expect.equal Nothing
@@ -144,6 +150,8 @@ addresses =
         , is "a socket" "postgres:///shop?host=/run/postgresql" (Socket (Path.from "/run/postgresql/.s.PGSQL.5432")) False "postgres" "" "shop"
         , is "a socket with a user" "postgres://app:x@/shop?host=/run/postgresql" (Socket (Path.from "/run/postgresql/.s.PGSQL.5432")) False "app" "x" "shop"
         , is "as a service gives it" "postgresql://a:b@ep-1.eu.example.tech/db?sslmode=require&channel_binding=require" (Host { host = "ep-1.eu.example.tech", port = 5432 }) True "a" "b" "db"
+        , refused "a binding to no TLS" "postgres://a@db/x?sslmode=disable&channel_binding=require"
+        , refused "a binding that is none" "postgres://a@db/x?channel_binding=bogus"
         , refused "what is silent without TLS" "postgres://a@db/x?sslmode=prefer"
         , refused "a setting that is not known" "postgres://a@db/x?ssl=no"
         , refused "another protocol" "mysql://a@db/x"

@@ -46,8 +46,9 @@ A row is read as the type that the function says it gives:
 
   - A record finds its columns by their names. `createdAt` is also `created_at`. Columns without a field are skipped, but a field without a column
     is an error, also if it is a `Maybe`.
-  - A tuple or a list has the columns in their order.
-  - Anything else is the value of the only column, as in `select count(*) from links`.
+  - A tuple or a list has the columns in their order, if there is more than one.
+  - Anything else is the value of the only column, as in `select count(*) from links`. That may be an array or JSON, for a list, and JSON for a record, whose
+    fields are looked for in it unless the column itself has the name.
 
 | PostgreSQL | nuni |
 | --- | --- |
@@ -84,7 +85,7 @@ A `:name` in a string, a comment or a quoted name is left alone, and so is `::in
 
 -}
 
-import Cell
+import Cell exposing (Cell)
 import Codec exposing (Decode, Encode)
 import Dict exposing (Dict)
 import Postgres.News as News exposing (News)
@@ -127,11 +128,16 @@ withConnections count (Config settings) =
     Config { settings | connections = count }
 
 
-{-| An open database, or a transaction in one. All tasks may use it at once, on all cores.
+{-| An open database, or a transaction in one. All tasks may use it at once, on all cores. Outside of the function that got it, it is closed.
+
+Which connection a statement gets is not known, so what is set for a connection, such as `search_path`, is set in a transaction and for that alone:
+`set local search_path = …`. With a plain `set`, whoever gets the connection next has it too.
+
 -}
 type Database
     = Shared News Pool
-    | Inside News Seat Int
+    -- Its connection, how deep it is in others, and whether there is one in it.
+    | Inside News Seat Int (Cell Bool)
 
 
 {-| Connect to a database, and close all connections at the end, whatever happens. One is opened at once, so that a wrong password is found
@@ -146,9 +152,11 @@ withDatabase (Config settings) failure use =
 -- ERRORS
 
 
-{-| - `Conflict` is a rule of the tables that refused a change, by its name: something that has to be unique is there already, for example.
-  - `Mismatch` is a row that is not what the type says. If the statement was to change something, it has.
-  - `Refused` is a mistake in the statement or its values.
+{-| - `Conflict` is a rule of the tables that refused a change, by its name. The code says what kind: `23505` is something that has to be unique and is there
+    already, `23503` something that is not there or still needed.
+  - `Mismatch` is a row that is not what the type says. If the statement was to change something, it has, unless it is part of a transaction or a
+    stream, which are undone if the task fails.
+  - `Refused` is a mistake in the statement or its values. Without a code it was not sent.
   - `Repeat` is a transaction that another one got in the way of. The same one may work now.
   - `Busy` says that no connection became free within 5 seconds.
   - `NotConnected` says that there is no connection, and why. Nothing was done.
@@ -157,9 +165,9 @@ withDatabase (Config settings) failure use =
 
 -}
 type Error
-    = Conflict { constraint : String, reason : String }
+    = Conflict { constraint : String, code : String, reason : String }
     | Mismatch String
-    | Refused { sql : String, reason : String }
+    | Refused { sql : String, code : String, reason : String }
     | Repeat String
     | Busy
     | NotConnected String
@@ -208,7 +216,7 @@ errorOf sql trouble =
             told sql fields
 
         Unfit reason ->
-            Refused { sql = sql, reason = reason }
+            Refused { sql = sql, code = "", reason = reason }
 
         Unread reason ->
             Mismatch reason
@@ -246,16 +254,20 @@ told sql fields =
                     field 'M'
     in
     if class == "23" then
-        Conflict { constraint = field 'n', reason = reason }
+        Conflict { constraint = field 'n', code = code, reason = reason }
 
     else if code == "0A000" && field 'R' == "RevalidateCachedQuery" then
         Repeat "a table was changed since the statement was used before"
 
     else if class == "42" || class == "22" || class == "0A" then
-        Refused { sql = sql, reason = reason }
+        Refused { sql = sql, code = code, reason = reason }
 
-    else if class == "40" then
+    else if code == "40001" || code == "40P01" then
         Repeat reason
+
+    -- The server does not know itself whether it was done.
+    else if code == "40003" then
+        Lost reason
 
     else if class == "28" || class == "3D" || code == "53300" || code == "57P03" then
         NotConnected reason
@@ -275,7 +287,7 @@ told sql fields =
 
     byOwner : Int -> Database -> Task Postgres.Error (List Link)
     byOwner owner =
-        Postgres.query "select code, url from links where owner = :owner order by code" { owner = owner }
+        Postgres.query "select code, url, note, created_at from links where owner = :owner" { owner = owner }
 
 Many rows are added by one statement if it gets them as JSON:
 
@@ -359,7 +371,7 @@ on database talk =
         Shared _ pool ->
             Pool.borrow identity pool (\seat -> Pool.talk seat talk)
 
-        Inside _ seat _ ->
+        Inside _ seat _ _ ->
             Pool.talk seat talk
 
 
@@ -368,7 +380,7 @@ needed.
 
     export : Database -> Stream Postgres.Error Link
     export =
-        Postgres.stream "select code, url from links order by code" {}
+        Postgres.stream "select code, url, note, created_at from links order by code" {}
 
 It has a connection of its own until it ends. In a transaction it uses that of the transaction, and other statements may run between its
 rows. If a statement that changes something is run like this outside of one, the change is only kept if the stream is read to its end.
@@ -383,14 +395,18 @@ stream sql values database =
                 (\seat ->
                     batches sql
                         values
+                        (\_ -> Task.succeed ())
                         seat
                         (Pool.await pool seat |> Task.andThen (\_ -> scripted seat "begin"))
                         (committed seat)
                 )
                 |> Stream.mapError (errorOf sql)
 
-        Inside _ seat _ ->
-            Stream.bracket (Task.succeed seat) (\_ -> Task.succeed ()) (\_ -> batches sql values seat (Task.succeed ()) (Task.succeed ()))
+        Inside _ seat _ _ ->
+            -- The server keeps what was not read until the transaction ends, if it is not told.
+            Stream.bracket (Cell.new Nothing)
+                (closed seat)
+                (\left -> batches sql values (\rest -> Cell.update (\_ -> ( rest, () )) left) seat (Task.succeed ()) (Task.succeed ()))
                 |> Stream.mapError (errorOf sql)
 
 
@@ -400,8 +416,22 @@ type Progress
     | End
 
 
-batches : (Encode p, Decode a) => String -> p -> Seat -> Task Trouble () -> Task Trouble () -> Stream Trouble a
-batches sql values seat before after =
+closed : Seat -> Cell (Maybe Wire.Portal) -> Task x ()
+closed seat left =
+    do
+        rest <- Cell.read left
+        case rest of
+            Just { portal } ->
+                Pool.talk seat (Wire.closePortal portal) |> Task.onError (\_ -> Task.succeed ())
+
+            Nothing ->
+                Task.succeed ()
+
+
+{-| `noted` is told what the server still has for this.
+-}
+batches : (Encode p, Decode a) => String -> p -> (Maybe Wire.Portal -> Task Trouble ()) -> Seat -> Task Trouble () -> Task Trouble () -> Stream Trouble a
+batches sql values noted seat before after =
     Stream.unfold
         (\progress ->
             case progress of
@@ -410,11 +440,13 @@ batches sql values seat before after =
                         before
                         fields <- Values.fieldsOf values |> Result.mapError Unfit |> Task.fromResult
                         found <- Pool.talk seat (Wire.startBatches sql fields)
+                        noted (portalOf found)
                         Task.succeed (Just (progressOf found))
 
                 Rest portal ->
                     do
                         found <- Pool.talk seat (Wire.batch portal)
+                        noted (portalOf found)
                         Task.succeed (Just (progressOf found))
 
                 End ->
@@ -422,6 +454,16 @@ batches sql values seat before after =
         )
         Start
         |> Stream.concatMap Stream.fromList
+
+
+portalOf : Batch a -> Maybe Wire.Portal
+portalOf found =
+    case found of
+        More _ portal ->
+            Just portal
+
+        Last _ ->
+            Nothing
 
 
 progressOf : Batch a -> ( List a, Progress )
@@ -441,21 +483,24 @@ progressOf found =
 {-| Several statements that all happen, or none. The function gets the database to use in it; if its task fails or is cancelled, all is
 undone.
 
-    move : { from : Int, to : Int, amount : Int } -> Database -> Task Postgres.Error ()
-    move { from, to, amount } =
+    order : { item : Int, count : Int } -> Database -> Task Postgres.Error ()
+    order { item, count } =
         Postgres.transaction identity
             (\database ->
                 do
-                    _ <- Postgres.execute "update accounts set balance = balance - :amount where id = :id" { amount = amount, id = from } database
-                    _ <- Postgres.execute "update accounts set balance = balance + :amount where id = :id" { amount = amount, id = to } database
+                    -- With `check (stock >= 0)` in the table this is a `Conflict` if there are too few, and nothing is ordered.
+                    _ <- Postgres.execute "update items set stock = stock - :count where id = :item" { item = item, count = count } database
+                    _ <- Postgres.execute "insert into orders (item, count) values (:item, :count)" { item = item, count = count } database
                     Task.succeed ()
             )
 
 After a statement in it has failed, PostgreSQL refuses all others. So if something may fail and the rest should go on, put that in a
-transaction of its own inside, which can be undone alone.
+transaction of its own inside, which can be undone alone. Of those in the same transaction there is one at a time: another one waits, and fails with `Busy`
+after 5 seconds.
 
-A statement through the outer `Database` is not part of it, and needs another connection. If many wait for one so, all of them wait until some
-fail with `Busy`.
+Use the `Database` that the function gets, and not the one outside. A statement through that is not part of the transaction and needs another
+connection; if many wait for one so, all of them wait until some fail with `Busy`. And if the one outside is a transaction itself, the statement is on the same
+connection, and is undone with the one inside.
 
 -}
 transaction : (Error -> x) -> (Database -> Task x a) -> Database -> Task x a
@@ -471,34 +516,63 @@ transaction failure use database =
                 (\seat ->
                     do
                         failing (scripted seat "begin")
-                        a <- use (Inside news seat 1)
+                        inner <- Cell.new False
+                        a <- use (Inside news seat 1 inner)
                         failing (committed seat)
                         Task.succeed a
                 )
 
-        Inside news seat depth ->
-            let
-                name =
-                    "nuni_" ++ String.fromInt depth
-            in
-            do
-                failing (scripted seat ("savepoint " ++ name))
-                Task.bracket (Cell.new False)
-                    (\kept ->
-                        do
-                            isKept <- Cell.read kept
-                            if isKept then
-                                Task.succeed ()
+        Inside news seat depth taken ->
+            Task.bracket (alone taken |> Task.mapError (errorOf "" >> failure))
+                (\_ -> Cell.update (\_ -> ( False, () )) taken)
+                (\_ -> nested failure (\inner -> use (Inside news seat (depth + 1) inner)) seat ("nuni_" ++ String.fromInt depth))
 
-                            else
-                                back seat name
+
+{-| Two at once would undo and keep what the other did.
+-}
+alone : Cell Bool -> Task Trouble ()
+alone taken =
+    do
+        got <-
+            Task.timeout Pool.patience
+                (Cell.wait
+                    (\isTaken ->
+                        if isTaken then
+                            Nothing
+
+                        else
+                            Just ( True, () )
                     )
-                    (\kept ->
-                        do
-                            a <- use (Inside news seat (depth + 1))
-                            failing (scripted seat ("release savepoint " ++ name))
-                            Cell.update (\_ -> ( True, a )) kept
-                    )
+                    taken
+                )
+        Result.fromMaybe NoneFree got |> Task.fromResult
+
+
+nested : (Error -> x) -> (Cell Bool -> Task x a) -> Seat -> String -> Task x a
+nested failure use seat name =
+    let
+        failing =
+            Task.mapError (errorOf "" >> failure)
+    in
+    do
+        failing (scripted seat ("savepoint " ++ name))
+        Task.bracket (Cell.new False)
+            (\kept ->
+                do
+                    isKept <- Cell.read kept
+                    if isKept then
+                        Task.succeed ()
+
+                    else
+                        back seat name
+            )
+            (\kept ->
+                do
+                    inner <- Cell.new False
+                    a <- use inner
+                    failing (scripted seat ("release savepoint " ++ name))
+                    Cell.update (\_ -> ( True, a )) kept
+            )
 
 
 {-| Undoes what was done since a savepoint. If the connection is of no use any more, there is nothing to do.
@@ -622,11 +696,11 @@ newsOf database =
         Shared news _ ->
             news
 
-        Inside news _ _ ->
+        Inside news _ _ _ ->
             news
 
 
-{-| What a task finds in the database, now and again after each notification of a channel: for a page that shows how things are, and stays right.
+{-| What a task finds in the database, now and again after notifications of a channel: for a page that shows how things are, and stays right.
 
     type alias Order =
         { id : Int, item : String }
@@ -641,6 +715,8 @@ newsOf database =
 
 The task runs for the first time when the server is sure to tell of what follows, so nothing is missed in between. The text of the notifications does not
 matter. However many come while it runs, or before the next value is asked for, it runs once more after them.
+
+Give it the `Database` of `withDatabase` and not that of a transaction, which may go on seeing things as they were.
 
 If the task fails, so does the stream, and with `Lost` if the connection breaks. To go on then, watch again: that begins with how things are.
 

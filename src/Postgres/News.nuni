@@ -21,9 +21,10 @@ type News
 
 
 {-| Who listens to each channel, by a number; and `active`, the channels of which the server has said that it will tell.
+Once it is `over`, nobody tells of anything.
 -}
 type alias Listeners =
-    { made : Int, channels : Dict String (Dict Int Ear), active : Set String }
+    { made : Int, channels : Dict String (Dict Int Ear), active : Set String, over : Bool }
 
 
 type alias Ear =
@@ -59,8 +60,23 @@ patience =
 open : Settings -> (News -> Task x a) -> Task x a
 open settings use =
     do
-        listeners <- Cell.new { made = 0, channels = Dict.empty, active = Set.empty }
+        listeners <- Cell.new { made = 0, channels = Dict.empty, active = Set.empty, over = False }
         Task.race (use (News listeners)) [ keep settings listeners ]
+            |> Task.finally (quiet { over = True } closed listeners)
+
+
+closed : Trouble
+closed =
+    NotOpen "it was closed, as the task of withDatabase has ended"
+
+
+{-| Ends all streams there are.
+-}
+quiet : { over : Bool } -> Trouble -> Cell Listeners -> Task x ()
+quiet { over } trouble listeners =
+    do
+        all <- Cell.update (\before -> ( { before | channels = Dict.empty, active = Set.empty, over = over }, before.channels )) listeners
+        Dict.values all |> List.concatMap Dict.values |> Task.forEach (end trouble)
 
 
 
@@ -118,7 +134,7 @@ enter : Cell Listeners -> Bool -> String -> Task x ( Int, Ear )
 enter listeners counts channel =
     do
         ear <- Cell.new { notes = [], size = 0, begun = False, counts = counts, end = refusal channel }
-        ( number, isActive ) <-
+        { number, isActive, over } <-
             Cell.update
                 (\before ->
                     let
@@ -128,17 +144,20 @@ enter listeners counts channel =
                     ( { before
                         | made = before.made + 1
                         , channels =
-                            if refusal channel == Nothing then
+                            if refusal channel == Nothing && not before.over then
                                 Dict.insert channel (Dict.insert before.made ear others) before.channels
 
                             else
                                 before.channels
                       }
-                    , ( before.made, Set.member channel before.active )
+                    , { number = before.made, isActive = Set.member channel before.active, over = before.over }
                     )
                 )
                 listeners
-        if isActive then
+        if over then
+            end closed ear
+
+        else if isActive then
             begin ear
 
         else
@@ -264,9 +283,7 @@ keep settings listeners =
                 Task.succeed ()
 
             Err trouble ->
-                do
-                    all <- Cell.update (\before -> ( { before | channels = Dict.empty, active = Set.empty }, before.channels )) listeners
-                    Dict.values all |> List.concatMap Dict.values |> Task.forEach (end trouble)
+                quiet { over = False } trouble listeners
         keep settings listeners
 
 

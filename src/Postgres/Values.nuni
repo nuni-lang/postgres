@@ -3,8 +3,9 @@ module Postgres.Values exposing (Value(..), chosen, fieldsOf, text)
 {-| What a program gives a statement, and how PostgreSQL wants it written.
 -}
 
-import Bytes
+import Bytes exposing (Bytes)
 import Codec exposing (Encode, Writer(..))
+import Json
 import Json.Encode as Encode
 import Postgres.Names as Names
 
@@ -15,6 +16,7 @@ type Value
     | Whole Int
     | Number Float
     | Text String
+    | Raw Bytes
     | Many (List Value)
     | Fields (List ( String, Value ))
 
@@ -35,42 +37,34 @@ fieldsOf values =
 -}
 chosen : List String -> List ( String, Value ) -> Result String (List Value)
 chosen names fields =
-    let
-        fits name ( field, _ ) =
-            field == name || Names.bare field == Names.bare name
+    do
+        found <- List.map (fieldFor fields) names |> Result.sequence
+        case List.find (\( field, _ ) -> not (List.any (\( name, _ ) -> name == field) found)) fields of
+            Just ( name, _ ) ->
+                Err ("the statement has no :" ++ name)
 
-        valueOf name =
-            case List.find (\( field, _ ) -> field == name) fields of
-                Just ( _, value ) ->
-                    Ok value
+            Nothing ->
+                Ok (List.map Tuple.second found)
 
-                Nothing ->
-                    case List.find (fits name) fields of
-                        Just ( _, value ) ->
-                            Ok value
 
-                        Nothing ->
-                            Err ("there is no value for :" ++ name)
-
-        all left done =
-            case left of
-                [] ->
-                    Ok done
-
-                name :: rest ->
-                    case valueOf name of
-                        Ok value ->
-                            all rest (List.push value done)
-
-                        Err why ->
-                            Err why
-    in
-    case List.find (\field -> not (List.any (\name -> fits name field) names)) fields of
-        Just ( name, _ ) ->
-            Err ("the statement has no :" ++ name)
+{-| The field of just this name, or else the one that is written another way.
+-}
+fieldFor : List ( String, Value ) -> String -> Result String ( String, Value )
+fieldFor fields name =
+    case List.find (\( field, _ ) -> field == name) fields of
+        Just found ->
+            Ok found
 
         Nothing ->
-            all names []
+            case List.filter (\( field, _ ) -> Names.bare field == Names.bare name) fields of
+                [ found ] ->
+                    Ok found
+
+                [] ->
+                    Err ("there is no value for :" ++ name)
+
+                _ ->
+                    Err ("several values could be meant by :" ++ name)
 
 
 {-| A value as text for a parameter of this type, or `Nothing` for `null`.
@@ -117,12 +111,17 @@ plain oid value =
 
         Text s ->
             if oid == 17 then
-                Bytes.fromBase64 s
-                    |> Maybe.map (\bytes -> "\\x" ++ Bytes.toHex bytes)
-                    |> Result.fromMaybe "a bytea needs Bytes, not a String"
+                Err "a bytea needs Bytes, not a String"
 
             else
                 Ok s
+
+        Raw bytes ->
+            if oid == 17 then
+                Ok ("\\x" ++ Bytes.toHex bytes)
+
+            else
+                Err "Bytes are for a bytea"
 
         Many items ->
             array oid items [] |> Result.map (\parts -> "{" ++ String.join "," parts ++ "}")
@@ -197,6 +196,9 @@ json value =
         Text s ->
             Encode.string s
 
+        Raw bytes ->
+            Json.value bytes
+
         Many items ->
             Encode.list json items
 
@@ -267,6 +269,9 @@ instance Writer Tree where
 
     writeString s =
         put (Text s)
+
+    writeBytes bytes =
+        put (Raw bytes)
 
     startList _ =
         begin (Items [])

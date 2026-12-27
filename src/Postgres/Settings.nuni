@@ -96,6 +96,7 @@ fromUrl url =
     do
         known (List.map Tuple.first (Url.query url))
         secure <- isSecure host (Url.queryValue "sslmode" url)
+        isBinding secure (Url.queryValue "channel_binding" url)
         database <- Url.percentDecode name |> Result.fromMaybe "the database's name cannot be read"
         Ok
             { place = place
@@ -113,8 +114,18 @@ fromUrl url =
             }
 
 
-{-| `channel_binding` is about who is at the other end, which the certificate says here.
+{-| Services write `require` into the address they give. It is about who is at the other end of TLS, which is certain here by the certificate, as that is
+always checked. Without TLS there is nothing to bind to.
 -}
+isBinding : Bool -> Maybe String -> Result String ()
+isBinding secure wanted =
+    if List.member wanted [ Nothing, Just "prefer", Just "disable" ] || (secure && wanted == Just "require") then
+        Ok ()
+
+    else
+        Err "channel_binding is `require` with TLS, or `prefer` or `disable`"
+
+
 known : List String -> Result String ()
 known names =
     case List.find (\name -> not (List.member name [ "sslmode", "host", "application_name", "channel_binding" ])) names of

@@ -274,6 +274,10 @@ heardFrom step bytes i state =
                 'G' ->
                     Stuck (Unfit "`copy … from stdin` is not supported")
 
+                -- What it copies out follows, and is gone through as after any mistake.
+                'H' ->
+                    heardFrom step bytes heard.to (Err (Unfit "`copy … to stdout` is not supported"))
+
                 'W' ->
                     Stuck (Unfit "replication is not supported")
 
