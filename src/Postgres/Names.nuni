@@ -1,0 +1,203 @@
+module Postgres.Names exposing (bare, numbered)
+
+{-| The `:names` in a statement, which PostgreSQL knows as `$1`, `$2` and so on.
+-}
+
+import Bytes exposing (Bytes)
+
+
+{-| A name by its letters and digits alone, so that `createdAt` is also `created_at`.
+-}
+bare : String -> String
+bare name =
+    String.filter Char.isAlphaNum name |> String.toLower
+
+
+{-| The statement with numbers, and the names in the order of those. What is in a string, a quoted name or a comment is left as it is.
+-}
+numbered : String -> Result String { sql : String, names : List String }
+numbered text =
+    scan (Bytes.fromString text) 0 0 [] []
+
+
+scan : Bytes -> Int -> Int -> List Bytes -> List String -> Result String { sql : String, names : List String }
+scan sql from i parts names =
+    case Bytes.indexOfAny marks i sql of
+        Nothing ->
+            Ok
+                { sql = Bytes.toStringLossy (Bytes.concat (List.push (Bytes.slice from (Bytes.width sql) sql) parts))
+                , names = names
+                }
+
+        Just at ->
+            let
+                mark =
+                    charAt at sql
+
+                next =
+                    charAt (at + 1) sql
+            in
+            if mark == '\'' then
+                scan sql from (stringEnd (isEscaped at sql) (at + 1) sql) parts names
+
+            else if mark == '"' then
+                scan sql from (after "\"" (at + 1) sql) parts names
+
+            else if mark == '-' && next == '-' then
+                scan sql from (after "\n" at sql) parts names
+
+            else if mark == '/' && next == '*' then
+                scan sql from (commentEnd 1 (at + 2) sql) parts names
+
+            else if mark == '$' && not (isInName (at - 1) sql) then
+                if Char.isDigit next then
+                    Err "values have names here: write :name, and not $1"
+
+                else
+                    scan sql from (dollarEnd at sql) parts names
+
+            else if mark == ':' && next == ':' then
+                scan sql from (at + 2) parts names
+
+            else if mark == ':' && (Char.isAlpha next || next == '_') then
+                let
+                    end =
+                        nameEnd (at + 1) sql
+
+                    name =
+                        Bytes.toStringLossy (Bytes.slice (at + 1) end sql)
+
+                    ( number, all ) =
+                        numberOf name names
+                in
+                scan sql
+                    end
+                    end
+                    (parts |> List.push (Bytes.slice from at sql) |> List.push (Bytes.fromString ("$" ++ String.fromInt number)))
+                    all
+
+            else
+                scan sql from (at + 1) parts names
+
+
+marks : Bytes
+marks =
+    Bytes.fromString "':\"-/$"
+
+
+numberOf : String -> List String -> ( Int, List String )
+numberOf name names =
+    let
+        before =
+            List.length (List.takeWhile (\other -> other /= name) names)
+    in
+    if before == List.length names then
+        ( before + 1, List.push name names )
+
+    else
+        ( before + 1, names )
+
+
+charAt : Int -> Bytes -> Char
+charAt i sql =
+    Bytes.get i sql |> Maybe.withDefault 0 |> Char.fromCode
+
+
+{-| Whether the byte there belongs to a name; those above 127 do, in PostgreSQL.
+-}
+isInName : Int -> Bytes -> Bool
+isInName i sql =
+    case Bytes.get i sql of
+        Just byte ->
+            byte > 127 || byte == 95 || Char.isAlphaNum (Char.fromCode byte)
+
+        Nothing ->
+            False
+
+
+nameEnd : Int -> Bytes -> Int
+nameEnd i sql =
+    if isInName i sql then
+        nameEnd (i + 1) sql
+
+    else
+        i
+
+
+{-| Behind the next place that has this, or the end.
+-}
+after : String -> Int -> Bytes -> Int
+after text i sql =
+    let
+        what =
+            Bytes.fromString text
+    in
+    Bytes.indexOf what i sql |> Maybe.map (\at -> at + Bytes.width what) |> Maybe.withDefault (Bytes.width sql)
+
+
+{-| `E'…'`, in which `\'` ends nothing.
+-}
+isEscaped : Int -> Bytes -> Bool
+isEscaped quote sql =
+    (charAt (quote - 1) sql == 'E' || charAt (quote - 1) sql == 'e') && not (isInName (quote - 2) sql)
+
+
+{-| A doubled quote ends one string and begins the next, which comes to the same.
+-}
+stringEnd : Bool -> Int -> Bytes -> Int
+stringEnd escaped i sql =
+    if escaped then
+        case Bytes.indexOfAny (Bytes.fromString "\\'") i sql of
+            Nothing ->
+                Bytes.width sql
+
+            Just at ->
+                if charAt at sql == '\\' then
+                    stringEnd escaped (at + 2) sql
+
+                else if charAt (at + 1) sql == '\'' then
+                    stringEnd escaped (at + 2) sql
+
+                else
+                    at + 1
+
+    else
+        after "'" i sql
+
+
+{-| Comments of this kind can be in each other.
+-}
+commentEnd : Int -> Int -> Bytes -> Int
+commentEnd depth i sql =
+    if depth == 0 then
+        i
+
+    else
+        case Bytes.indexOfAny (Bytes.fromString "*/") i sql of
+            Nothing ->
+                Bytes.width sql
+
+            Just at ->
+                if charAt at sql == '*' && charAt (at + 1) sql == '/' then
+                    commentEnd (depth - 1) (at + 2) sql
+
+                else if charAt at sql == '/' && charAt (at + 1) sql == '*' then
+                    commentEnd (depth + 1) (at + 2) sql
+
+                else
+                    commentEnd depth (at + 1) sql
+
+
+{-| Behind a string such as `$$…$$` or `$body$…$body$`, or behind a `$` that begins none.
+-}
+dollarEnd : Int -> Bytes -> Int
+dollarEnd at sql =
+    let
+        end =
+            nameEnd (at + 1) sql
+    in
+    if charAt end sql == '$' then
+        after (Bytes.toStringLossy (Bytes.slice at (end + 1) sql)) (end + 1) sql
+
+    else
+        at + 1

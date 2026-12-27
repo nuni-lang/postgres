@@ -1,0 +1,281 @@
+module PartsTest exposing (addresses, arrays, login, messages, names, values)
+
+{-| What needs no server.
+-}
+
+import Bytes exposing (Bytes)
+import Dict
+import Expect
+import Postgres.Names as Names
+import Postgres.Rows as Rows
+import Postgres.Scram as Scram
+import Postgres.Settings as Settings exposing (Place(..))
+import Postgres.Values as Values
+import Postgres.Wire as Wire exposing (Heard(..), Trouble(..))
+import Path
+import Codec exposing (Decode, Encode)
+import Test exposing (Test, describe, test)
+
+
+names : Test
+names =
+    let
+        is name sql expected found =
+            test name <| \_ -> Names.numbered sql |> Expect.equal (Ok { sql = expected, names = found })
+
+        same name sql =
+            is name sql sql []
+    in
+    describe "names in a statement"
+        [ is "two, and one of them twice" "select :a + :b_1 + :a" "select $1 + $2 + $1" [ "a", "b_1" ]
+        , is "at the end" "x = :id" "x = $1" [ "id" ]
+        , is "a type behind it" ":id::int" "$1::int" [ "id" ]
+        , same "a type" "a::int, b :: text"
+        , same "a string" "select ':a', 'it''s :a'"
+        , is "behind a string" "select '\\', :a" "select '\\', $1" [ "a" ]
+        , is "a string with escapes" "select E'\\':a', :b" "select E'\\':a', $1" [ "b" ]
+        , is "a name that ends with e" "select type':a', :b" "select type':a', $1" [ "b" ]
+        , same "a quoted name" "select \"a:b\" from \"x\"\"y:z\""
+        , is "a comment to the end of the line" "a -- :no\n:b" "a -- :no\n$1" [ "b" ]
+        , is "a comment in a comment" "/* :a /* :b */ :c */ :d" "/* :a /* :b */ :c */ $1" [ "d" ]
+        , is "a string in dollars" "$$ :a $$ :b" "$$ :a $$ $1" [ "b" ]
+        , is "a string in dollars with a name" "$x$ :a $$ :c $x$ :b" "$x$ :a $$ :c $x$ $1" [ "b" ]
+        , same "a slice, an assignment and a dollar in a name" "a[1:2], a := 1, x$1, b[1: n]"
+        , same "a division and a minus" "a / b - c * 2"
+        , same "what is not closed" "select ':a"
+        , same "letters of others" "select 'ä', ü"
+        , test "a number is refused" <| \_ -> Names.numbered "select $1" |> Result.toMaybe |> Expect.equal Nothing
+        ]
+
+
+values : Test
+values =
+    let
+        written : Encode a => Int -> a -> Result String (Maybe String)
+        written oid value =
+            Values.fieldsOf { x = value }
+                |> Result.andThen (Values.chosen [ "x" ])
+                |> Result.andThen
+                    (\all ->
+                        case all of
+                            [ one ] ->
+                                Values.text oid one
+
+                            _ ->
+                                Err "not one"
+                    )
+
+        is name oid value expected =
+            test name <| \_ -> written oid value |> Expect.equal (Ok expected)
+
+        nothing : Maybe Int
+        nothing =
+            Nothing
+
+        chosen all =
+            Values.fieldsOf { userId = 1, name = "x" } |> Result.andThen (Values.chosen all) |> Result.map List.length
+    in
+    describe "values"
+        [ is "a number" 23 5 (Just "5")
+        , is "nothing" 23 nothing Nothing
+        , is "true" 16 True (Just "true")
+        , is "a list" 1016 [ 1, -2 ] (Just "{\"1\",\"-2\"}")
+        , is "a list of texts" 1009 [ "a", "b \"c\" \\", "NULL", "" ] (Just "{\"a\",\"b \\\"c\\\" \\\\\",\"NULL\",\"\"}")
+        , is "nothing in a list" 1016 [ Just 1, Nothing ] (Just "{\"1\",NULL}")
+        , is "a list in a list" 1016 [ [ 1 ], [ 2 ] ] (Just "{{\"1\"},{\"2\"}}")
+        , is "a list as JSON" 3802 [ 1, 2 ] (Just "[1,2]")
+        , is "a text as JSON" 3802 "a" (Just "\"a\"")
+        , is "bytes" 17 (Bytes.fromList [ 0, 255 ]) (Just "\\x00ff")
+        , is "bytes in a list" 1001 [ Bytes.fromList [ 1 ] ] (Just "{\"\\\\x01\"}")
+        , test "a name with _ finds a field" <| \_ -> chosen [ "user_id", "name" ] |> Expect.equal (Ok 2)
+        , test "one is missing" <| \_ -> chosen [ "user_id", "name", "at" ] |> Expect.equal (Err "there is no value for :at")
+        , test "one is too much" <| \_ -> chosen [ "name" ] |> Expect.equal (Err "the statement has no :userId")
+        , test "no record" <| \_ -> Values.fieldsOf 5 |> Result.toMaybe |> Expect.equal Nothing
+        ]
+
+
+login : Test
+login =
+    let
+        nonce =
+            "rOprNGfwEbeRWgbNEkqO"
+
+        first =
+            Scram.clientFirst { user = "user", nonce = nonce }
+
+        answer =
+            Scram.prove { password = "pencil", nonce = nonce, first = first }
+    in
+    describe "SCRAM-SHA-256"
+        [ test "the example of RFC 7677" <|
+            \_ ->
+                answer "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+                    |> Expect.equal
+                        (Ok
+                            { message = "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="
+                            , server = "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="
+                            }
+                        )
+        , test "another's answer" <| \_ -> answer "r=other,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096" |> Result.toMaybe |> Expect.equal Nothing
+        , test "the server adds nothing of its own" <| \_ -> answer ("r=" ++ nonce ++ ",s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096") |> Result.toMaybe |> Expect.equal Nothing
+        , test "too much work" <| \_ -> answer ("r=" ++ nonce ++ "x,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=900000000") |> Result.toMaybe |> Expect.equal Nothing
+        ]
+
+
+addresses : Test
+addresses =
+    let
+        read address =
+            Settings.fromString address
+                |> Result.toMaybe
+                |> Maybe.map (\s -> { place = s.place, secure = s.secure, user = s.user, password = s.password (), database = s.database })
+
+        is name address place secure user password database =
+            test name <| \_ -> read address |> Expect.equal (Just { place = place, secure = secure, user = user, password = password, database = database })
+
+        refused name address =
+            test name <| \_ -> read address |> Expect.equal Nothing
+    in
+    describe "addresses"
+        [ is "all of it" "postgres://app:s%40cret@db.example.com:6432/shop" (Host { host = "db.example.com", port = 6432 }) True "app" "s@cret" "shop"
+        , is "little of it" "postgresql://localhost" (Host { host = "localhost", port = 5432 }) False "postgres" "" "postgres"
+        , is "without TLS" "postgres://a@db/x?sslmode=disable" (Host { host = "db", port = 5432 }) False "a" "" "x"
+        , is "IPv6" "postgres://a@[::1]/x" (Host { host = "::1", port = 5432 }) False "a" "" "x"
+        , is "a socket" "postgres:///shop?host=/run/postgresql" (Socket (Path.from "/run/postgresql/.s.PGSQL.5432")) False "postgres" "" "shop"
+        , is "a socket with a user" "postgres://app:x@/shop?host=/run/postgresql" (Socket (Path.from "/run/postgresql/.s.PGSQL.5432")) False "app" "x" "shop"
+        , is "as a service gives it" "postgresql://a:b@ep-1.eu.example.tech/db?sslmode=require&channel_binding=require" (Host { host = "ep-1.eu.example.tech", port = 5432 }) True "a" "b" "db"
+        , refused "what is silent without TLS" "postgres://a@db/x?sslmode=prefer"
+        , refused "a setting that is not known" "postgres://a@db/x?ssl=no"
+        , refused "another protocol" "mysql://a@db/x"
+        , refused "no address" "db"
+        , test "an error does not tell the password" <|
+            \_ ->
+                [ "postgres://a:hunter2@db/x?ssl=no", "postgres://a:hunter2@d b/x", "mysql://a:hunter2@db/x" ]
+                    |> List.filterMap
+                        (\address ->
+                            case Settings.fromString address of
+                                Err why ->
+                                    Just why
+
+                                Ok _ ->
+                                    Nothing
+                        )
+                    |> List.map (String.contains "hunter2")
+                    |> Expect.equal [ False, False, False ]
+        ]
+
+
+{-| A message of the server.
+-}
+said : String -> List Bytes -> Bytes
+said kind parts =
+    let
+        body =
+            Bytes.concat parts
+    in
+    Bytes.concat [ Bytes.fromString kind, number (Bytes.width body + 4), body ]
+
+
+number : Int -> Bytes
+number n =
+    Bytes.fromList [ n // 16777216, n // 65536, n // 256, n ]
+
+
+text : String -> Bytes
+text s =
+    Bytes.append (Bytes.fromString s) (Bytes.fromList [ 0 ])
+
+
+{-| Hears bytes in two parts.
+-}
+inTwo : Int -> Bytes -> Maybe ( Result Trouble (List String), Char, Bytes )
+inTwo at bytes =
+    let
+        step heard kinds =
+            Ok (List.push (String.fromChar heard.kind) kinds)
+    in
+    case Wire.hear step (Bytes.slice 0 at bytes) (Ok []) of
+        Ready state status rest ->
+            Just ( state, status, Bytes.append rest (Bytes.slice at (Bytes.width bytes) bytes) )
+
+        Waits state rest ->
+            case Wire.hear step (Bytes.append rest (Bytes.slice at (Bytes.width bytes) bytes)) state of
+                Ready end status others ->
+                    Just ( end, status, others )
+
+                _ ->
+                    Nothing
+
+        Stuck _ ->
+            Nothing
+
+
+messages : Test
+messages =
+    let
+        ready =
+            said "Z" [ Bytes.fromString "I" ]
+
+        answer =
+            Bytes.concat [ said "1" [], said "D" [ Bytes.fromList [ 0, 1 ], number 3, Bytes.fromString "abc" ], said "C" [ text "SELECT 1" ], ready ]
+
+        mistake =
+            Bytes.concat [ said "1" [], said "E" [ text "SERROR", text "C42601", text "Msyntax", Bytes.fromList [ 0 ] ], ready, Bytes.fromString "next" ]
+    in
+    describe "messages"
+        [ test "cut at each byte" <|
+            \_ ->
+                List.range 0 (Bytes.width answer)
+                    |> List.filter (\at -> inTwo at answer /= Just ( Ok [ "1", "D", "C" ], 'I', Bytes.empty ))
+                    |> Expect.equal []
+        , test "a mistake, cut at each byte" <|
+            \_ ->
+                List.range 0 (Bytes.width mistake)
+                    |> List.filter
+                        (\at ->
+                            inTwo at mistake
+                                /= Just ( Err (Told (Dict.fromList [ ( 'S', "ERROR" ), ( 'C', "42601" ), ( 'M', "syntax" ) ])), 'I', Bytes.fromString "next" )
+                        )
+                    |> Expect.equal []
+        , test "copy is no reason to wait for ever" <|
+            \_ -> inTwo 0 (said "G" [ Bytes.fromList [ 0, 0, 0 ] ]) |> Expect.equal Nothing
+        ]
+
+
+arrays : Test
+arrays =
+    let
+        cell oid content =
+            Rows.row (Rows.headerOf [ ( "x", oid ) ]) (Bytes.append (number (Bytes.width (Bytes.fromString content))) (Bytes.fromString content)) 0
+
+        read : Decode a => Int -> String -> Result String a
+        read oid content =
+            Codec.decode (cell oid content) |> Result.mapError Codec.problemToString
+
+        texts : String -> Result String (List (Maybe String))
+        texts =
+            read 1009
+
+        is name content expected =
+            test name <| \_ -> texts content |> Expect.equal (Ok expected)
+
+        grid : Result String (List (List Int))
+        grid =
+            read 1007 "{{1,2},{3,4}}"
+
+        whole : Int -> String -> Result String Int
+        whole =
+            read
+    in
+    describe "columns"
+        [ is "no elements" "{}" []
+        , is "some" "{a,NULL,b c}" [ Just "a", Nothing, Just "b c" ]
+        , is "in quotes" "{\"a,b\",\"NULL\",\"\",\"q\\\"\\\\\",\"ä\\é\"}" (List.map Just [ "a,b", "NULL", "", "q\"\\", "äé" ])
+        , is "that begin elsewhere" "[0:1]={a,b}" [ Just "a", Just "b" ]
+        , test "in each other" <| \_ -> grid |> Expect.equal (Ok [ [ 1, 2 ], [ 3, 4 ] ])
+        , test "not closed" <| \_ -> texts "{a,\"b" |> Result.toMaybe |> Expect.equal Nothing
+        , test "a sum" <| \_ -> whole 1700 "12.00" |> Expect.equal (Ok 12)
+        , test "a fraction" <| \_ -> whole 1700 "12.5" |> Expect.equal (Err "expected a whole number, but this is 12.5")
+        , test "too large" <| \_ -> whole 1700 "99999999999999999999" |> Result.toMaybe |> Expect.equal Nothing
+        , test "a text is no number" <| \_ -> whole 25 "12" |> Expect.equal (Err "expected a whole number, but this is text")
+        ]

@@ -1,0 +1,572 @@
+module Postgres.Pool exposing (Pool, Seat, await, borrow, enter, leave, open, status, talk)
+
+{-| The connections to a database, and who has which. Nothing outside of this module knows how they are shared, so that this can change.
+
+Whoever needs a connection takes a seat. If one is free it is in the seat at once, else the seat stands in a line, and whoever gives a
+connection back puts it into the first seat there. That wakes one task and not all. A connection stays in its seat for as long as it is
+needed, for a statement or a transaction.
+
+A connection is open for as long as a task runs that `Tcp.connect` was given. Here those are the pool's own, its keepers: one for each connection
+there may be. A keeper opens one when it is asked to, gives it to the line, and closes it when its session's `ending` says so.
+-}
+
+import Cell exposing (Cell)
+import Dict
+import Duration exposing (Duration)
+import Postgres.Settings exposing (Settings)
+import Postgres.Wire as Wire exposing (Ending(..), Session, Trouble(..))
+import Queue
+import Task exposing (Task)
+
+
+type Pool
+    = Pool { line : Cell Line, wanted : Cell Int }
+
+
+{-| The connections that nobody uses, and the seats that wait: those of `first`, then those of `last` from its end. `open` counts the
+connections there are or will be, and `ready` those there are.
+-}
+type alias Line =
+    { free : List Session, first : List Seat, last : List Seat, open : Int, ready : Int, most : Int }
+
+
+type alias Seat =
+    Cell State
+
+
+{-| What is in a seat. `Away` is a session that a statement is talking to; the cell says which statement. `Gone` is one that broke, or was
+cut off, and `Left` a seat that nobody has any more.
+-}
+type State
+    = Waiting
+    | Here Session
+    | Away (Cell ()) (Cell (Maybe Ending))
+    | Gone Trouble Ending (Cell (Maybe Ending))
+    | Failed Trouble
+    | Left
+
+
+{-| How long to wait for a free connection, or for a new one.
+-}
+patience : Duration
+patience =
+    Duration.seconds 5
+
+
+{-| After how long a connection that was not used is asked whether it still works.
+-}
+doubt : Duration
+doubt =
+    Duration.seconds 5
+
+
+open : (Trouble -> x) -> Settings -> (Pool -> Task x a) -> Task x a
+open failure settings use =
+    do
+        line <- Cell.new { free = [], first = [], last = [], open = 0, ready = 0, most = max 1 settings.connections }
+        wanted <- Cell.new 0
+        let
+            pool =
+                Pool { line = line, wanted = wanted }
+        Task.race
+            (do
+                -- One is opened at once, so that a wrong password is no surprise later.
+                borrow failure pool (\_ -> Task.succeed ())
+                use pool
+            )
+            (List.map (\_ -> keep settings pool) (List.range 1 (max 1 settings.connections)))
+
+
+
+-- SEATS
+
+
+{-| A seat, which may have to wait: that is what `await` does. This does not, so it can be what a `bracket` gets.
+-}
+enter : Pool -> Task x Seat
+enter pool =
+    do
+        seat <- Cell.new Waiting
+        stand pool seat
+        Task.succeed seat
+
+
+type Place
+    = Got Session
+    | Wanted
+    | InLine
+
+
+stand : Pool -> Seat -> Task x ()
+stand (Pool { line, wanted }) seat =
+    do
+        found <-
+            Cell.update
+                (\before ->
+                    case before.free of
+                        session :: rest ->
+                            ( { before | free = rest }, Got session )
+
+                        [] ->
+                            if before.open < before.most then
+                                ( { before | last = seat :: before.last, open = before.open + 1 }, Wanted )
+
+                            else
+                                ( { before | last = seat :: before.last }, InLine )
+                )
+                line
+        case found of
+            Got session ->
+                fill (Here session) seat
+
+            Wanted ->
+                Cell.update (\n -> ( n + 1, () )) wanted
+
+            InLine ->
+                Task.succeed ()
+
+
+fill : State -> Seat -> Task x ()
+fill state seat =
+    Cell.update (\_ -> ( state, () )) seat
+
+
+{-| Takes the first seat out of the line.
+-}
+nextOf : Line -> ( Line, Maybe Seat )
+nextOf line =
+    case line.first of
+        seat :: rest ->
+            ( { line | first = rest }, Just seat )
+
+        [] ->
+            case List.reverse line.last of
+                seat :: rest ->
+                    ( { line | first = rest, last = [] }, Just seat )
+
+                [] ->
+                    ( line, Nothing )
+
+
+give : Pool -> Session -> Task x ()
+give (Pool { line }) session =
+    do
+        seat <-
+            Cell.update
+                (\before ->
+                    case nextOf before of
+                        ( after, Just seat ) ->
+                            ( after, Just seat )
+
+                        ( after, Nothing ) ->
+                            ( { after | free = session :: after.free }, Nothing )
+                )
+                line
+        case seat of
+            Just first ->
+                fill (Here session) first
+
+            Nothing ->
+                Task.succeed ()
+
+
+{-| Gives back what is in a seat. A transaction that did not end is undone, and a connection that a statement was cut off from is closed.
+-}
+leave : Pool -> Seat -> Task x ()
+leave ((Pool { line }) as pool) seat =
+    do
+        state <-
+            Cell.update
+                (\before ->
+                    case before of
+                        Waiting ->
+                            ( Waiting, Waiting )
+
+                        _ ->
+                            ( Left, before )
+                )
+                seat
+        case state of
+            Waiting ->
+                do
+                    stood <- Cell.update (without seat) line
+                    if stood then
+                        Task.succeed ()
+
+                    else
+                        -- Somebody took it out of the line just now, to fill it.
+                        do
+                            Cell.wait
+                                (\now ->
+                                    case now of
+                                        Waiting ->
+                                            Nothing
+
+                                        _ ->
+                                            Just ( now, () )
+                                )
+                                seat
+                            leave pool seat
+
+            Here session ->
+                if session.status == 'I' then
+                    give pool session
+
+                else
+                    undo pool session
+
+            Away _ ending ->
+                end Cancel ending
+
+            Gone _ how ending ->
+                end how ending
+
+            Failed _ ->
+                Task.succeed ()
+
+            Left ->
+                Task.succeed ()
+
+
+without : Seat -> Line -> ( Line, Bool )
+without seat line =
+    let
+        others =
+            List.filter (\other -> other /= seat)
+    in
+    if List.member seat line.first || List.member seat line.last then
+        ( { line | first = others line.first, last = others line.last }, True )
+
+    else
+        ( line, False )
+
+
+end : Ending -> Cell (Maybe Ending) -> Task x ()
+end how ending =
+    Cell.update (\_ -> ( Just how, () )) ending
+
+
+undo : Pool -> Session -> Task x ()
+undo pool session =
+    do
+        result <- Task.attempt (Task.timeout patience (Wire.script "rollback" session))
+        case result of
+            Ok (Just ( _, after )) ->
+                if after.status == 'I' then
+                    give pool after
+
+                else
+                    end Close session.ending
+
+            _ ->
+                end Close session.ending
+
+
+{-| Waits until there is a connection in the seat that works.
+-}
+await : Pool -> Seat -> Task Trouble ()
+await ((Pool { line }) as pool) seat =
+    let
+        arrived state =
+            case state of
+                Waiting ->
+                    Nothing
+
+                _ ->
+                    Just ( state, state )
+    in
+    do
+        now <- Cell.read seat
+        state <-
+            case now of
+                Waiting ->
+                    Task.timeout patience (Cell.wait arrived seat)
+
+                _ ->
+                    Task.succeed (Just now)
+        case state of
+            Just (Here session) ->
+                if Duration.elapsed session.used > doubt then
+                    do
+                        alive <- Task.attempt (Task.timeout (Duration.seconds 2) (talk seat Wire.sync))
+                        if alive == Ok (Just ()) then
+                            Task.succeed ()
+
+                        else
+                            do
+                                exchange pool seat
+                                await pool seat
+
+                else
+                    Task.succeed ()
+
+            Just (Failed trouble) ->
+                Task.fail trouble
+
+            Just _ ->
+                Task.fail over
+
+            Nothing ->
+                do
+                    { ready } <- Cell.read line
+                    if ready == 0 then
+                        Task.fail late
+
+                    else
+                        Task.fail NoneFree
+
+
+late : Trouble
+late =
+    NotOpen "the server did not answer within 5 seconds"
+
+
+over : Trouble
+over =
+    Cut "this transaction or stream is over"
+
+
+{-| Another connection for one that does not work any more. It is not interrupted, as the seat would be lost in between.
+-}
+exchange : Pool -> Seat -> Task x ()
+exchange pool seat =
+    Task.succeed ()
+        |> Task.finally
+            (do
+                old <- Cell.update (\state -> ( Waiting, state )) seat
+                case old of
+                    Gone _ _ ending ->
+                        end Close ending
+
+                    Away _ ending ->
+                        end Close ending
+
+                    Here session ->
+                        end Close session.ending
+
+                    _ ->
+                        Task.succeed ()
+                stand pool seat
+            )
+
+
+{-| A connection for as long as a task needs it.
+-}
+borrow : (Trouble -> x) -> Pool -> (Seat -> Task x a) -> Task x a
+borrow failure pool use =
+    Task.bracket (enter pool)
+        (leave pool)
+        (\seat ->
+            do
+                await pool seat |> Task.mapError failure
+                use seat
+        )
+
+
+
+-- STATEMENTS
+
+
+{-| Talks to the server over the connection in a seat. Others that want to wait until it is done. If it is cancelled, or the connection
+breaks, the seat is of no more use.
+-}
+talk : Seat -> (Session -> Task Trouble ( Result Trouble a, Session )) -> Task Trouble a
+talk seat use =
+    Task.bracket (Cell.new ())
+        (\me ->
+            Cell.update
+                (\state ->
+                    case state of
+                        Away who ending ->
+                            if who == me then
+                                ( Gone (Cut "a statement was cancelled in the middle, which ends its transaction") Cancel ending, () )
+
+                            else
+                                ( state, () )
+
+                        _ ->
+                            ( state, () )
+                )
+                seat
+        )
+        (\me ->
+            do
+                taken <- Cell.wait (take me) seat
+                session <- Task.fromResult taken
+                ( result, after ) <- use session |> Task.onError (broken me session seat)
+                Cell.update
+                    (\state ->
+                        case state of
+                            Away _ _ ->
+                                ( Here after, () )
+
+                            _ ->
+                                ( state, () )
+                    )
+                    seat
+                Task.fromResult result
+        )
+
+
+take : Cell () -> State -> Maybe ( State, Result Trouble Session )
+take me state =
+    case state of
+        Here session ->
+            Just ( Away me session.ending, Ok session )
+
+        Away _ _ ->
+            Nothing
+
+        Gone trouble _ _ ->
+            Just ( state, Err trouble )
+
+        Failed trouble ->
+            Just ( state, Err trouble )
+
+        Waiting ->
+            Just ( state, Err over )
+
+        Left ->
+            Just ( state, Err over )
+
+
+broken : Cell () -> Session -> Seat -> Trouble -> Task Trouble a
+broken _ session seat trouble =
+    let
+        how =
+            case trouble of
+                Unfit _ ->
+                    Cancel
+
+                _ ->
+                    Close
+    in
+    do
+        fill (Gone trouble how session.ending) seat
+        Task.fail trouble
+
+
+{-| The status of the session in a seat, if it is there: see `Wire.Session`.
+-}
+status : Seat -> Task x (Maybe Char)
+status seat =
+    Cell.read seat
+        |> Task.map
+            (\state ->
+                case state of
+                    Here session ->
+                        Just session.status
+
+                    _ ->
+                        Nothing
+            )
+
+
+
+-- KEEPERS
+
+
+keep : Settings -> Pool -> Task x a
+keep settings ((Pool { wanted }) as pool) =
+    do
+        Cell.wait
+            (\n ->
+                if n > 0 then
+                    Just ( n - 1, () )
+
+                else
+                    Nothing
+            )
+            wanted
+        result <- Task.attempt (connection settings pool)
+        case result of
+            Ok _ ->
+                closed pool
+
+            Err trouble ->
+                notOpened pool trouble
+        keep settings pool
+
+
+{-| Opens one, and stays until it is to be closed.
+-}
+connection : Settings -> Pool -> Task Trouble ()
+connection settings ((Pool { line }) as pool) =
+    do
+        opened <- Cell.new False
+        Task.race
+            (Wire.open settings
+                (\session ->
+                    do
+                        Cell.update (\_ -> ( True, () )) opened
+                        Cell.update (\before -> ( { before | ready = before.ready + 1 }, () )) line
+                        give pool session
+                        how <- Cell.wait (Maybe.map (\wish -> ( Just wish, wish ))) session.ending
+                        Cell.update (\before -> ( { before | ready = before.ready - 1 }, () )) line
+                        -- The connection is closed after this, so that the server cannot have given its number to another.
+                        case how of
+                            Cancel ->
+                                Task.timeout patience (Wire.cancel settings session.key)
+                                    |> Task.attempt
+                                    |> Task.map (\_ -> ())
+
+                            Close ->
+                                Task.succeed ()
+                )
+            )
+            [ do
+                Task.sleep patience
+                isOpen <- Cell.read opened
+                if isOpen then
+                    forever
+
+                else
+                    Task.fail late
+            ]
+
+
+forever : Task x a
+forever =
+    do
+        never <- Queue.new 1
+        Queue.take never
+
+
+{-| If somebody waits, another is opened in its place.
+-}
+closed : Pool -> Task x ()
+closed (Pool { line, wanted }) =
+    do
+        again <-
+            Cell.update
+                (\before ->
+                    if List.isEmpty before.first && List.isEmpty before.last then
+                        ( { before | open = before.open - 1 }, False )
+
+                    else
+                        ( before, True )
+                )
+                line
+        if again then
+            Cell.update (\n -> ( n + 1, () )) wanted
+
+        else
+            Task.succeed ()
+
+
+{-| Those who wait are told, unless there are other connections to wait for.
+-}
+notOpened : Pool -> Trouble -> Task x ()
+notOpened (Pool { line }) trouble =
+    do
+        waiting <-
+            Cell.update
+                (\before ->
+                    if before.open > 1 then
+                        ( { before | open = before.open - 1 }, [] )
+
+                    else
+                        ( { before | open = before.open - 1, first = [], last = [] }, before.first ++ List.reverse before.last )
+                )
+                line
+        Task.forEach (fill (Failed trouble)) waiting

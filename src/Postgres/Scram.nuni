@@ -1,0 +1,74 @@
+module Postgres.Scram exposing (Proof, clientFirst, prove)
+
+{-| SCRAM-SHA-256 (RFC 5802 and 7677): both sides show that they know the password, and neither says it.
+-}
+
+import Bitwise
+import Bytes exposing (Bytes)
+import Crypto
+
+
+{-| What goes to the server, and what it has to answer.
+-}
+type alias Proof =
+    { message : String, server : String }
+
+
+{-| The first message, without what goes before it (`n,,`). PostgreSQL knows the user already.
+-}
+clientFirst : { user : String, nonce : String } -> String
+clientFirst { user, nonce } =
+    "n=" ++ user ++ ",r=" ++ nonce
+
+
+{-| The answer to the server's first message.
+-}
+prove : { password : String, nonce : String, first : String } -> String -> Result String Proof
+prove { password, nonce, first } challenge =
+    let
+        parts =
+            String.split "," challenge
+
+        part name =
+            List.find (String.startsWith (name ++ "=")) parts |> Maybe.map (String.dropLeft 2)
+    in
+    case ( part "r", part "s" |> Maybe.andThen Bytes.fromBase64, part "i" |> Maybe.andThen String.toInt ) of
+        ( Just both, Just salt, Just rounds ) ->
+            if not (String.startsWith nonce both) || both == nonce then
+                Err "the server's answer is not one to this login"
+
+            else if rounds < 1 || rounds > 1000000 then
+                Err "the server asks for too much work to log in"
+
+            else
+                let
+                    salted =
+                        Crypto.pbkdf2Sha256 { salt = salt, rounds = rounds, length = 32 } (Bytes.fromString password)
+
+                    clientKey =
+                        mac salted "Client Key"
+
+                    unproven =
+                        "c=biws,r=" ++ both
+
+                    whole =
+                        first ++ "," ++ challenge ++ "," ++ unproven
+
+                    signature =
+                        mac (Crypto.hash Crypto.sha256 clientKey) whole
+
+                    proof =
+                        Bytes.fromList (List.map2 Bitwise.xor (Bytes.toList clientKey) (Bytes.toList signature))
+                in
+                Ok
+                    { message = unproven ++ ",p=" ++ Bytes.toBase64 proof
+                    , server = "v=" ++ Bytes.toBase64 (mac (mac salted "Server Key") whole)
+                    }
+
+        _ ->
+            Err "the server's part of the login cannot be read"
+
+
+mac : Bytes -> String -> Bytes
+mac key message =
+    Crypto.hash (Crypto.hmacSha256 key) (Bytes.fromString message)

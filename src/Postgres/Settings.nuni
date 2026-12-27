@@ -1,0 +1,151 @@
+module Postgres.Settings exposing (Place(..), Settings, fromString)
+
+{-| Where a database is and how to get in, from its address.
+-}
+
+import Path exposing (Path)
+import Url exposing (Url)
+
+
+type Place
+    = Host { host : String, port : Int }
+    | Socket Path
+
+
+{-| The password is in a function, so that `Debug.toString` does not show it.
+-}
+type alias Settings =
+    { place : Place
+    , secure : Bool
+    , user : String
+    , password : () -> String
+    , database : String
+    , application : String
+    , connections : Int
+    }
+
+
+fromString : String -> Result String Settings
+fromString text =
+    case Url.fromString (withHost text) of
+        Nothing ->
+            Err "the database's address cannot be read: it is like postgres://user:password@host:5432/database"
+
+        Just url ->
+            if Url.scheme url == "postgres" || Url.scheme url == "postgresql" then
+                fromUrl url
+
+            else
+                Err "a database's address begins with postgres://"
+
+
+{-| An address may have no host, as that of a socket. A `Url` has one.
+-}
+withHost : String -> String
+withHost text =
+    case String.split "://" text of
+        scheme :: ((_ :: _) as others) ->
+            let
+                rest =
+                    String.join "://" others
+
+                authority =
+                    rest |> String.split "?" |> firstOf |> String.split "/" |> firstOf
+            in
+            if authority == "" || String.endsWith "@" authority then
+                scheme ++ "://" ++ authority ++ "localhost" ++ String.dropLeft (String.length authority) rest
+
+            else
+                text
+
+        _ ->
+            text
+
+
+firstOf : List String -> String
+firstOf =
+    List.head >> Maybe.withDefault ""
+
+
+fromUrl : Url -> Result String Settings
+fromUrl url =
+    let
+        login =
+            Url.user url |> Maybe.withDefault { name = "postgres", password = "" }
+
+        secret =
+            login.password
+
+        port =
+            Url.port url |> Maybe.withDefault 5432
+
+        host =
+            Url.queryValue "host" url
+                |> Maybe.withDefault (Url.host url |> String.replace "[" "" |> String.replace "]" "")
+
+        place =
+            if String.startsWith "/" host then
+                Socket (Path.join (".s.PGSQL." ++ String.fromInt port) (Path.from host))
+
+            else
+                Host { host = host, port = port }
+
+        name =
+            Url.path url |> String.dropLeft 1
+    in
+    do
+        known (List.map Tuple.first (Url.query url))
+        secure <- isSecure host (Url.queryValue "sslmode" url)
+        database <- Url.percentDecode name |> Result.fromMaybe "the database's name cannot be read"
+        Ok
+            { place = place
+            , secure = secure
+            , user = login.name
+            , password = \_ -> secret
+            , database =
+                if database == "" then
+                    login.name
+
+                else
+                    database
+            , application = Url.queryValue "application_name" url |> Maybe.withDefault ""
+            , connections = 10
+            }
+
+
+{-| `channel_binding` is about who is at the other end, which the certificate says here.
+-}
+known : List String -> Result String ()
+known names =
+    case List.find (\name -> not (List.member name [ "sslmode", "host", "application_name", "channel_binding" ])) names of
+        Just name ->
+            Err ("the database's address has a setting that is not known here: " ++ name)
+
+        Nothing ->
+            Ok ()
+
+
+isSecure : String -> Maybe String -> Result String Bool
+isSecure host mode =
+    case mode of
+        Nothing ->
+            Ok (not (String.startsWith "/" host || List.member host [ "localhost", "127.0.0.1", "::1" ]))
+
+        Just "disable" ->
+            Ok False
+
+        Just "require" ->
+            Ok True
+
+        Just "verify-ca" ->
+            Ok True
+
+        Just "verify-full" ->
+            Ok True
+
+        Just other ->
+            Err
+                ("sslmode="
+                    ++ other
+                    ++ " is not supported: `require` encrypts and checks the certificate, `disable` does neither"
+                )

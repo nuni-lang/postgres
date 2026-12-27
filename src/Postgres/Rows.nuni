@@ -1,0 +1,731 @@
+module Postgres.Rows exposing (Header, Place, columnsOf, headerOf, row)
+
+{-| Rows as PostgreSQL sends them, read as the type of the program says.
+-}
+
+import Bytes exposing (Bytes)
+import Codec exposing (Problem, Reader(..))
+import Dict exposing (Dict)
+import Json
+import Json.Decode
+import Postgres.Names as Names
+
+
+{-| The name and the type of each column, and where each name is: as it is written, and by its letters and digits. A name that several have is
+at -1.
+-}
+type alias Header =
+    { columns : List ( String, Int ), at : Dict String Int, loosely : Dict String Int }
+
+
+headerOf : List ( String, Int ) -> Header
+headerOf columns =
+    let
+        places nameOf =
+            List.foldl
+                (\( i, ( name, _ ) ) known ->
+                    Dict.insert (nameOf name)
+                        (if Dict.member (nameOf name) known then
+                            -1
+
+                         else
+                            i
+                        )
+                        known
+                )
+                Dict.empty
+                (List.indexedMap Tuple.pair columns)
+    in
+    { columns = columns, at = places identity, loosely = places Names.bare }
+
+
+{-| The names and types in the columns of a RowDescription, from where the first begins.
+-}
+columnsOf : Int -> Int -> Bytes -> List ( String, Int ) -> List ( String, Int )
+columnsOf left i bytes done =
+    if left <= 0 then
+        done
+
+    else
+        let
+            end =
+                Bytes.indexOf (Bytes.fromList [ 0 ]) i bytes |> Maybe.withDefault (Bytes.width bytes)
+        in
+        columnsOf (left - 1)
+            (end + 19)
+            bytes
+            (List.push ( Bytes.toStringLossy (Bytes.slice i end bytes), int32At (end + 7) bytes ) done)
+
+
+type Place
+    = Row Header Bytes Int
+    | Cell Int Bytes Int Int
+    | Element Int Item
+    | Inside Json.Node
+    | Wrong String
+
+
+{-| A row in some bytes, from where its first column begins.
+-}
+row : Header -> Bytes -> Int -> Place
+row =
+    Row
+
+
+int32At : Int -> Bytes -> Int
+int32At i bytes =
+    let
+        byte at =
+            Bytes.get at bytes |> Maybe.withDefault 0
+
+        n =
+            byte i * 16777216 + byte (i + 1) * 65536 + byte (i + 2) * 256 + byte (i + 3)
+    in
+    if n >= 2147483648 then
+        n - 4294967296
+
+    else
+        n
+
+
+{-| Where a column begins, with its length.
+-}
+startOf : Int -> Int -> Bytes -> Int
+startOf before i bytes =
+    if before <= 0 then
+        i
+
+    else
+        startOf (before - 1) (i + 4 + max 0 (int32At i bytes)) bytes
+
+
+column : Header -> Bytes -> Int -> Int -> Place
+column header bytes start i =
+    case List.get i header.columns of
+        Just ( _, oid ) ->
+            let
+                at =
+                    startOf i start bytes
+
+                size =
+                    int32At at bytes
+            in
+            if isJson oid && size >= 0 then
+                json (Bytes.slice (at + 4) (at + 4 + size) bytes)
+
+            else
+                Cell oid bytes (at + 4) size
+
+        Nothing ->
+            Wrong "there is no such column"
+
+
+isJson : Int -> Bool
+isJson oid =
+    oid == 114 || oid == 3802
+
+
+json : Bytes -> Place
+json bytes =
+    case Json.Decode.decodeBytes Json.reader bytes of
+        Ok node ->
+            Inside node
+
+        Err error ->
+            Wrong (Json.errorToString error)
+
+
+{-| A row of one column stands for what is in it.
+-}
+only : Place -> Place
+only place =
+    case place of
+        Row header bytes start ->
+            if List.length header.columns == 1 then
+                column header bytes start 0
+
+            else
+                place
+
+        _ ->
+            place
+
+
+textOf : Bytes -> Int -> Int -> String
+textOf bytes from size =
+    Bytes.toStringLossy (Bytes.slice from (from + size) bytes)
+
+
+
+-- TYPES
+
+
+{-| What a type is called in an error.
+-}
+kindOf : Int -> String
+kindOf oid =
+    if isWhole oid then
+        "a whole number"
+
+    else if oid == 700 || oid == 701 || oid == 1700 then
+        "a number"
+
+    else if oid == 16 then
+        "true or false"
+
+    else if oid == 17 then
+        "bytes"
+
+    else if oid == 1114 then
+        "a timestamp without a zone"
+
+    else if oid == 1184 then
+        "a timestamptz"
+
+    else if elementOf oid /= Nothing then
+        "an array"
+
+    else if isJson oid then
+        "JSON"
+
+    else
+        "text"
+
+
+isWhole : Int -> Bool
+isWhole oid =
+    oid == 20 || oid == 21 || oid == 23 || oid == 26
+
+
+{-| The type in an array of this type, for those where it matters.
+-}
+elementOf : Int -> Maybe Int
+elementOf oid =
+    case oid of
+        1000 ->
+            Just 16
+
+        1001 ->
+            Just 17
+
+        1005 ->
+            Just 21
+
+        1007 ->
+            Just 23
+
+        1016 ->
+            Just 20
+
+        1028 ->
+            Just 26
+
+        1021 ->
+            Just 700
+
+        1022 ->
+            Just 701
+
+        1231 ->
+            Just 1700
+
+        1009 ->
+            Just 25
+
+        1015 ->
+            Just 1043
+
+        1115 ->
+            Just 1114
+
+        1185 ->
+            Just 1184
+
+        199 ->
+            Just 114
+
+        3807 ->
+            Just 3802
+
+        _ ->
+            Nothing
+
+
+expected : String -> String -> Result Problem a
+expected what found =
+    Err (Codec.problem ("expected " ++ what ++ ", but this is " ++ found))
+
+
+{-| The type and the text of a single value; what else it is.
+-}
+single : String -> (Int -> String -> Result Problem a) -> (Json.Node -> Result Problem a) -> Place -> Result Problem a
+single what read inside place =
+    case only place of
+        Cell oid bytes from size ->
+            if size < 0 then
+                expected what "null"
+
+            else
+                read oid (textOf bytes from size)
+
+        Element oid (One text) ->
+            read oid text
+
+        Element _ Null ->
+            expected what "null"
+
+        Element _ (Many _) ->
+            expected what "an array"
+
+        Inside node ->
+            inside node
+
+        Wrong why ->
+            Err (Codec.problem why)
+
+        Row header _ _ ->
+            expected what ("a row of " ++ String.fromInt (List.length header.columns) ++ " columns")
+
+
+wholeOf : Int -> String -> Result Problem Int
+wholeOf oid text =
+    if isWhole oid || oid == 1700 then
+        let
+            ( digits, rest ) =
+                case String.split "." text of
+                    [ before, after ] ->
+                        ( before, after )
+
+                    _ ->
+                        ( text, "" )
+        in
+        if String.all (\c -> c == '0') rest then
+            String.toInt digits
+                |> Result.fromMaybe (Codec.problem ("expected a whole number that fits an Int, but this is " ++ text))
+
+        else
+            expected "a whole number" text
+
+    else
+        expected "a whole number" (kindOf oid)
+
+
+numberOf : Int -> String -> Result Problem Float
+numberOf oid text =
+    if isWhole oid || oid == 700 || oid == 701 || oid == 1700 then
+        case text of
+            "NaN" ->
+                Ok (0 / 0)
+
+            "Infinity" ->
+                Ok (1 / 0)
+
+            "-Infinity" ->
+                Ok (-1 / 0)
+
+            _ ->
+                String.toFloat text |> Result.fromMaybe (Codec.problem ("expected a number, but this is " ++ text))
+
+    else
+        expected "a number" (kindOf oid)
+
+
+truthOf : Int -> String -> Result Problem Bool
+truthOf oid text =
+    if oid == 16 then
+        Ok (text == "t")
+
+    else
+        expected "true or false" (kindOf oid)
+
+
+{-| What `Instant` and `Bytes` read, and else what PostgreSQL wrote.
+-}
+stringOf : Int -> String -> Result Problem String
+stringOf oid text =
+    if oid == 1184 then
+        Ok (isoOf text)
+
+    else if oid == 17 then
+        Bytes.fromHex (String.dropLeft 2 text)
+            |> Maybe.map Bytes.toBase64
+            |> Result.fromMaybe (Codec.problem "these bytes cannot be read: is bytea_output changed?")
+
+    else
+        Ok text
+
+
+{-| `2026-12-26 18:04:05.25+00` as RFC 3339 has it. An offset may have no minutes.
+-}
+isoOf : String -> String
+isoOf text =
+    let
+        withT =
+            String.replace " " "T" text
+
+        sign =
+            String.slice (String.length text - 3) (String.length text - 2) text
+    in
+    if String.endsWith "+00" text then
+        String.dropRight 3 withT ++ "Z"
+
+    else if sign == "+" || sign == "-" then
+        withT ++ ":00"
+
+    else
+        withT
+
+
+
+-- ARRAYS
+
+
+type Item
+    = Null
+    | One String
+    | Many (List Item)
+
+
+{-| An array as PostgreSQL writes it: `{1,NULL,"a \"b\""}`, and `[0:1]={…}` if it does not begin at 1.
+-}
+items : String -> Maybe (List Item)
+items text =
+    let
+        bytes =
+            Bytes.fromString text
+
+        start =
+            if String.startsWith "[" text then
+                Bytes.indexOf (Bytes.fromString "=") 0 bytes |> Maybe.map ((+) 1) |> Maybe.withDefault 0
+
+            else
+                0
+    in
+    if Bytes.get start bytes == Just 123 then
+        case itemsFrom bytes (start + 1) [] of
+            Just ( found, end ) ->
+                if end == Bytes.width bytes then
+                    Just found
+
+                else
+                    Nothing
+
+            Nothing ->
+                Nothing
+
+    else
+        Nothing
+
+
+{-| The items up to a `}`, and what is behind that.
+-}
+itemsFrom : Bytes -> Int -> List Item -> Maybe ( List Item, Int )
+itemsFrom bytes i done =
+    case Bytes.get i bytes of
+        -- }
+        Just 125 ->
+            Just ( done, i + 1 )
+
+        -- ,
+        Just 44 ->
+            itemsFrom bytes (i + 1) done
+
+        -- {
+        Just 123 ->
+            itemsFrom bytes (i + 1) []
+                |> Maybe.andThen (\( inner, next ) -> itemsFrom bytes next (List.push (Many inner) done))
+
+        -- "
+        Just 34 ->
+            quotedFrom bytes (i + 1) []
+                |> Maybe.andThen (\( text, next ) -> itemsFrom bytes next (List.push (One text) done))
+
+        Just _ ->
+            Bytes.indexOfAny (Bytes.fromString ",}") i bytes
+                |> Maybe.andThen
+                    (\end ->
+                        let
+                            text =
+                                textOf bytes i (end - i)
+                        in
+                        itemsFrom bytes
+                            end
+                            (List.push
+                                (if text == "NULL" then
+                                    Null
+
+                                 else
+                                    One text
+                                )
+                                done
+                            )
+                    )
+
+        Nothing ->
+            Nothing
+
+
+quotedFrom : Bytes -> Int -> List Bytes -> Maybe ( String, Int )
+quotedFrom bytes i parts =
+    Bytes.indexOfAny (Bytes.fromString "\"\\") i bytes
+        |> Maybe.andThen
+            (\at ->
+                let
+                    before =
+                        List.push (Bytes.slice i at bytes) parts
+                in
+                if Bytes.get at bytes == Just 34 then
+                    Just ( Bytes.toStringLossy (Bytes.concat before), at + 1 )
+
+                else
+                    -- What is behind a \ is meant as it is. It may be the first byte of a longer character, whose others then follow.
+                    quotedFromEscape bytes (at + 1) before
+            )
+
+
+quotedFromEscape : Bytes -> Int -> List Bytes -> Maybe ( String, Int )
+quotedFromEscape bytes i parts =
+    quotedFrom bytes (i + 1) (List.push (Bytes.slice i (i + 1) bytes) parts)
+
+
+{-| The elements of a value that is an array.
+-}
+elementsOf : Place -> Result Problem (List Place)
+elementsOf place =
+    let
+        within oid found =
+            List.map
+                (\item ->
+                    case ( item, isJson oid ) of
+                        ( One text, True ) ->
+                            json (Bytes.fromString text)
+
+                        _ ->
+                            Element oid item
+                )
+                found
+    in
+    case place of
+        Cell oid bytes from size ->
+            if size < 0 then
+                expected "an array" "null"
+
+            else
+                let
+                    text =
+                        textOf bytes from size
+                in
+                case ( String.startsWith "{" text || String.startsWith "[" text, items text ) of
+                    ( True, Just found ) ->
+                        Ok (within (elementOf oid |> Maybe.withDefault 25) found)
+
+                    _ ->
+                        expected "an array" (kindOf oid)
+
+        Element oid (Many found) ->
+            Ok (within oid found)
+
+        Element oid _ ->
+            expected "an array" (kindOf oid)
+
+        Wrong why ->
+            Err (Codec.problem why)
+
+        _ ->
+            expected "an array" "a row"
+
+
+
+-- READING
+
+
+{-| A single column with JSON in it: a record may be meant to be in that.
+-}
+alone : Header -> Bytes -> Int -> Maybe Json.Node
+alone header bytes start =
+    case only (Row header bytes start) of
+        Inside node ->
+            Just node
+
+        _ ->
+            Nothing
+
+
+place_ : Header -> Bytes -> Int -> String -> Place
+place_ header bytes start name =
+    let
+        found =
+            case Dict.get name header.at of
+                Just i ->
+                    Just i
+
+                Nothing ->
+                    Dict.get (Names.bare name) header.loosely
+    in
+    case found of
+        Just i ->
+            if i < 0 then
+                Wrong "more than one column has this name: give each its own with `as`"
+
+            else
+                column header bytes start i
+
+        Nothing ->
+            Wrong "there is no column of this name"
+
+
+instance Reader Place where
+    readNull place =
+        case only place of
+            Cell _ _ _ size ->
+                size < 0
+
+            Element _ Null ->
+                True
+
+            Inside node ->
+                readNull node
+
+            _ ->
+                False
+
+    readBool =
+        single "true or false" truthOf readBool
+
+    readInt =
+        single "a whole number" wholeOf readInt
+
+    readFloat =
+        single "a number" numberOf readFloat
+
+    readString =
+        single "text" stringOf readString
+
+    foldItems f done place =
+        case only place of
+            Inside node ->
+                foldItems (\i one -> f i (Inside one)) done node
+
+            Row header bytes start ->
+                foldPlaces f 0 (List.indexedMap (\i _ -> column header bytes start i) header.columns) done
+
+            other ->
+                case elementsOf other of
+                    Ok found ->
+                        foldPlaces f 0 found done
+
+                    Err why ->
+                        Err why
+
+    foldFields f done place =
+        case place of
+            Row header bytes start ->
+                case alone header bytes start of
+                    Just node ->
+                        foldFields (\name one -> f name (Inside one)) done node
+
+                    Nothing ->
+                        foldColumns f header bytes start 0 header.columns done
+
+            Inside node ->
+                foldFields (\name one -> f name (Inside one)) done node
+
+            _ ->
+                expected "a record" "a single value"
+
+    findField name place =
+        case place of
+            Row header bytes start ->
+                case ( place_ header bytes start name, alone header bytes start ) of
+                    ( Wrong _, Just node ) ->
+                        findField name node |> Maybe.map Inside
+
+                    ( found, _ ) ->
+                        Just found
+
+            Inside node ->
+                findField name node |> Maybe.map Inside
+
+            _ ->
+                Nothing
+
+    readObject place =
+        case place of
+            Row _ _ _ ->
+                Ok ()
+
+            Inside node ->
+                readObject node
+
+            Wrong why ->
+                Err (Codec.problem why)
+
+            _ ->
+                expected "a record" "a single value"
+
+    onlyField place =
+        case only place of
+            Inside node ->
+                onlyField node |> Maybe.map (\( name, one ) -> ( name, Inside one ))
+
+            _ ->
+                Nothing
+
+    itemOf i count place =
+        case place of
+            Row header bytes start ->
+                if List.length header.columns == count then
+                    Ok (column header bytes start i)
+
+                else
+                    case alone header bytes start of
+                        Just node ->
+                            itemOf i count node |> Result.map Inside
+
+                        Nothing ->
+                            expected (String.fromInt count ++ " columns") ("a row of " ++ String.fromInt (List.length header.columns))
+
+            Inside node ->
+                itemOf i count node |> Result.map Inside
+
+            _ ->
+                case elementsOf place of
+                    Ok found ->
+                        if List.length found == count then
+                            List.get i found |> Result.fromMaybe (Codec.problem "there is no such element")
+
+                        else
+                            expected (String.fromInt count ++ " elements") (String.fromInt (List.length found))
+
+                    Err why ->
+                        Err why
+
+
+foldPlaces : (Int -> Place -> b -> Result Problem b) -> Int -> List Place -> b -> Result Problem b
+foldPlaces f i places done =
+    case places of
+        [] ->
+            Ok done
+
+        place :: rest ->
+            case f i place done of
+                Ok next ->
+                    foldPlaces f (i + 1) rest next
+
+                Err why ->
+                    Err why
+
+
+foldColumns : (String -> Place -> b -> Result Problem b) -> Header -> Bytes -> Int -> Int -> List ( String, Int ) -> b -> Result Problem b
+foldColumns f header bytes start i columns done =
+    case columns of
+        [] ->
+            Ok done
+
+        ( name, _ ) :: rest ->
+            case f name (column header bytes start i) done of
+                Ok next ->
+                    foldColumns f header bytes start (i + 1) rest next
+
+                Err why ->
+                    Err why

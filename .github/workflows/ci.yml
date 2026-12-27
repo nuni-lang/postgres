@@ -1,0 +1,46 @@
+# Runs the tests with the oldest PostgreSQL that is supported and the newest. nuni is built from its master, as this uses what is not released yet.
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: [15, 19]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:${{ matrix.postgres }}
+        env:
+          POSTGRES_USER: app
+          POSTGRES_PASSWORD: secret
+          POSTGRES_DB: shop
+          POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U app" --health-interval 2s --health-retries 20
+    steps:
+      - uses: actions/checkout@v7
+        with: { path: postgres }
+      - uses: actions/checkout@v7
+        with: { repository: nuni-lang/nuni, path: nuni }
+      - name: Build nuni
+        working-directory: nuni
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc libssl-dev tzdata
+          rustup toolchain install
+          cargo build --locked --profile gate -p nuni
+      - name: Test
+        working-directory: postgres
+        env:
+          POSTGRES_TEST_URL: postgres://app:secret@127.0.0.1:5432/shop
+        run: ../nuni/target/gate/nuni test

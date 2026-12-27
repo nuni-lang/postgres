@@ -1,0 +1,928 @@
+module Postgres.Wire exposing
+    ( Answer, Ending(..), Portal, Session, Statement, Trouble(..)
+    , Batch(..), batch, cancel, closePortal, firstRow, open, rows, script, startBatches, sync
+    , Heard(..), hear, heardFrom
+    )
+
+{-| What is said to a server, and what it answers: PostgreSQL's protocol 3.0, with values as text.
+
+Each function here gets the session as it was before and gives the one after. If its task fails, or is cancelled, nobody knows what the
+server still sends, and the connection is of no more use. A mistake that the server only tells of is in the result.
+-}
+
+import Bitwise
+import Bytes exposing (Bytes)
+import Cell exposing (Cell)
+import Codec exposing (Decode)
+import Dict exposing (Dict)
+import Duration exposing (Stopwatch)
+import Net
+import Postgres.Names as Names
+import Postgres.Rows as Rows exposing (Header)
+import Postgres.Scram as Scram
+import Postgres.Settings exposing (Place(..), Settings)
+import Postgres.Values as Values exposing (Value)
+import Random
+import Sink
+import Stream
+import Task exposing (Task)
+import Tcp
+import Tls
+
+
+{-| Why there is no answer: what the server says is wrong, with its fields; values that do not fit the statement; a row that does not fit the
+type; a connection that broke, or was not made; none that was free.
+-}
+type Trouble
+    = Told (Dict Char String)
+    | Unfit String
+    | Unread String
+    | Cut String
+    | NotOpen String
+    | NoneFree
+
+
+{-| An open connection between two statements. `status` is `I` outside of a transaction, `T` in one and `E` in one that failed. `ending` is
+for whoever keeps the connection open: it says that it is to be closed.
+-}
+type alias Session =
+    { wire : Tcp.Connection
+    , rest : Bytes
+    , status : Char
+    , statements : Dict String Statement
+    , order : List String
+    , made : Int
+    , key : Bytes
+    , ending : Cell (Maybe Ending)
+    , used : Stopwatch
+    }
+
+
+{-| Whether the server may still be at work on something that nobody wants any more.
+-}
+type Ending
+    = Close
+    | Cancel
+
+
+type alias Statement =
+    { name : String, sql : String, names : List String, types : List Int, header : Header }
+
+
+{-| The rows, and the server's word for what was done, such as `UPDATE 3`.
+-}
+type alias Answer a =
+    { rows : List a, tag : String }
+
+
+
+-- MESSAGES
+
+
+int32 : Int -> Bytes
+int32 n =
+    Bytes.fromList [ Bitwise.shiftRightBy 24 n, Bitwise.shiftRightBy 16 n, Bitwise.shiftRightBy 8 n, n ]
+
+
+int16 : Int -> Bytes
+int16 n =
+    Bytes.fromList [ Bitwise.shiftRightBy 8 n, n ]
+
+
+zero : String -> Bytes
+zero text =
+    Bytes.append (Bytes.fromString text) (Bytes.fromList [ 0 ])
+
+
+message : String -> List Bytes -> Bytes
+message kind parts =
+    let
+        body =
+            Bytes.concat parts
+    in
+    Bytes.concat [ Bytes.fromString kind, int32 (Bytes.width body + 4), body ]
+
+
+{-| "That was all": the server answers with its status, and forgets a mistake before it.
+-}
+syncing : Bytes
+syncing =
+    message "S" []
+
+
+byteAt : Int -> Bytes -> Int
+byteAt i bytes =
+    Bytes.get i bytes |> Maybe.withDefault 0
+
+
+int32At : Int -> Bytes -> Int
+int32At i bytes =
+    let
+        n =
+            byteAt i bytes * 16777216 + byteAt (i + 1) bytes * 65536 + byteAt (i + 2) bytes * 256 + byteAt (i + 3) bytes
+    in
+    if n >= 2147483648 then
+        n - 4294967296
+
+    else
+        n
+
+
+int16At : Int -> Bytes -> Int
+int16At i bytes =
+    byteAt i bytes * 256 + byteAt (i + 1) bytes
+
+
+{-| A text that ends with a zero byte, and where the next thing begins.
+-}
+textAt : Int -> Bytes -> ( String, Int )
+textAt i bytes =
+    let
+        end =
+            Bytes.indexOf (Bytes.fromList [ 0 ]) i bytes |> Maybe.withDefault (Bytes.width bytes)
+    in
+    ( Bytes.toStringLossy (Bytes.slice i end bytes), end + 1 )
+
+
+{-| What a message has in it is between `from` and `to`.
+-}
+type alias Message =
+    { kind : Char, bytes : Bytes, from : Int, to : Int }
+
+
+messageAt : Int -> Bytes -> Maybe Message
+messageAt i bytes =
+    let
+        end =
+            i + 1 + int32At (i + 1) bytes
+    in
+    if i + 5 > Bytes.width bytes || end > Bytes.width bytes then
+        Nothing
+
+    else
+        -- A length below 4 is no message; it is taken for an empty one, so that this goes on.
+        Just { kind = Char.fromCode (byteAt i bytes), bytes = bytes, from = i + 5, to = max (i + 5) end }
+
+
+{-| How many bytes are needed from here to go on.
+-}
+missing : Bytes -> Int
+missing bytes =
+    if Bytes.width bytes < 5 then
+        5 - Bytes.width bytes
+
+    else
+        1 + int32At 1 bytes - Bytes.width bytes
+
+
+send : Tcp.Connection -> Bytes -> Task Trouble ()
+send wire bytes =
+    Sink.write bytes wire.output |> Task.mapError (Stream.errorToString >> Cut)
+
+
+{-| At least so many bytes more, behind those that are there.
+-}
+more : Tcp.Connection -> Int -> Bytes -> Task Trouble Bytes
+more wire least before =
+    let
+        gather needed pieces =
+            do
+                piece <- Stream.first wire.input |> Task.mapError (Stream.errorToString >> Cut)
+                case piece of
+                    Just bytes ->
+                        if Bytes.width bytes >= needed then
+                            Task.succeed (List.push bytes pieces)
+
+                        else
+                            gather (needed - Bytes.width bytes) (List.push bytes pieces)
+
+                    Nothing ->
+                        Task.fail (Cut "the server closed it")
+    in
+    gather least
+        (if Bytes.width before == 0 then
+            []
+
+         else
+            [ before ]
+        )
+        |> Task.map
+            (\pieces ->
+                case pieces of
+                    [ single ] ->
+                        single
+
+                    _ ->
+                        Bytes.concat pieces
+            )
+
+
+behind : Int -> Bytes -> Bytes
+behind i bytes =
+    if i >= Bytes.width bytes then
+        Bytes.empty
+
+    else
+        Bytes.slice i (Bytes.width bytes) bytes
+
+
+
+-- LISTENING
+
+
+{-| How far the server has come: to the end of its answer, with its status and what came behind; to the end of what is there; or to something it
+wants that this cannot give.
+-}
+type Heard s
+    = Ready (Result Trouble s) Char Bytes
+    | Waits (Result Trouble s) Bytes
+    | Stuck Trouble
+
+
+{-| Goes through what has come. After a mistake the rest of the answer is still gone through, so that the session can go on.
+-}
+hear : (Message -> s -> Result Trouble s) -> Bytes -> Result Trouble s -> Heard s
+hear step bytes state =
+    heardFrom step bytes 0 state
+
+
+heardFrom : (Message -> s -> Result Trouble s) -> Bytes -> Int -> Result Trouble s -> Heard s
+heardFrom step bytes i state =
+    case messageAt i bytes of
+        Nothing ->
+            Waits state (behind i bytes)
+
+        Just heard ->
+            case heard.kind of
+                'Z' ->
+                    Ready state (Char.fromCode (byteAt heard.from bytes)) (behind heard.to bytes)
+
+                'E' ->
+                    heardFrom step
+                        bytes
+                        heard.to
+                        (case state of
+                            Err (Told _) ->
+                                state
+
+                            _ ->
+                                Err (Told (fieldsOf heard.from heard Dict.empty))
+                        )
+
+                'G' ->
+                    Stuck (Unfit "`copy … from stdin` is not supported")
+
+                'W' ->
+                    Stuck (Unfit "replication is not supported")
+
+                _ ->
+                    case state of
+                        Ok s ->
+                            heardFrom step bytes heard.to (step heard s)
+
+                        Err _ ->
+                            heardFrom step bytes heard.to state
+
+
+fieldsOf : Int -> Message -> Dict Char String -> Dict Char String
+fieldsOf i heard done =
+    let
+        kind =
+            byteAt i heard.bytes
+    in
+    if kind == 0 || i >= heard.to then
+        done
+
+    else
+        let
+            ( text, end ) =
+                textAt (i + 1) heard.bytes
+        in
+        fieldsOf end heard (Dict.insert (Char.fromCode kind) text done)
+
+
+{-| Says something, and hears the answer to its end.
+-}
+talk : Bytes -> s -> (Message -> s -> Result Trouble s) -> Session -> Task Trouble ( Result Trouble s, Session )
+talk bytes start step session =
+    do
+        send session.wire bytes
+        listen session (hear step session.rest (Ok start)) step
+
+
+listen : Session -> Heard s -> (Message -> s -> Result Trouble s) -> Task Trouble ( Result Trouble s, Session )
+listen session heard step =
+    case heard of
+        Ready state status rest ->
+            Task.succeed ( state, { session | rest = rest, status = status, used = Duration.start () } )
+
+        Waits state rest ->
+            more session.wire (missing rest) rest
+                |> Task.mapError
+                    (\cut ->
+                        case state of
+                            -- Before it closes a connection it may say why.
+                            Err ((Told _) as told) ->
+                                told
+
+                            _ ->
+                                cut
+                    )
+                |> Task.andThen (\bytes -> listen session (hear step bytes state) step)
+
+        Stuck trouble ->
+            Task.fail trouble
+
+
+{-| Whether the server is still there.
+-}
+sync : Session -> Task Trouble ( Result Trouble (), Session )
+sync =
+    talk syncing () (\_ _ -> Ok ())
+
+
+tagged : Message -> String
+tagged heard =
+    Tuple.first (textAt heard.from heard.bytes)
+
+
+{-| Runs a text of any number of statements without values, and gives the word for the last.
+-}
+script : String -> Session -> Task Trouble ( Result Trouble String, Session )
+script sql session =
+    if hasZero sql then
+        Task.succeed ( Err (Unfit "there is a zero character in the statement"), session )
+
+    else
+        talk (message "Q" [ zero sql ])
+            ""
+            (\heard tag ->
+                if heard.kind == 'C' then
+                    Ok (tagged heard)
+
+                else
+                    Ok tag
+            )
+            session
+
+
+hasZero : String -> Bool
+hasZero =
+    String.contains "\u{0000}"
+
+
+
+-- STATEMENTS
+
+
+{-| How many statements a connection keeps prepared.
+-}
+most : Int
+most =
+    256
+
+
+{-| The statement as the server knows it, which is told of it the first time.
+-}
+prepared : String -> Session -> Task Trouble ( Result Trouble Statement, Session )
+prepared sql session =
+    case Dict.get sql session.statements of
+        Just statement ->
+            Task.succeed ( Ok statement, session )
+
+        Nothing ->
+            case numbered sql of
+                Err why ->
+                    Task.succeed ( Err (Unfit why), session )
+
+                Ok known ->
+                    let
+                        name =
+                            "nuni" ++ String.fromInt session.made
+
+                        ( dropped, room ) =
+                            makeRoom session
+                    in
+                    do
+                        ( result, after ) <-
+                            talk
+                                (Bytes.concat
+                                    [ dropped
+                                    , message "P" [ zero name, zero known.sql, int16 0 ]
+                                    , message "D" [ Bytes.fromString "S", zero name ]
+                                    , syncing
+                                    ]
+                                )
+                                { name = name, sql = known.sql, names = known.names, types = [], header = Rows.headerOf [] }
+                                described
+                                { room | made = room.made + 1 }
+                        case result of
+                            Ok statement ->
+                                Task.succeed
+                                    ( result
+                                    , { after | statements = Dict.insert sql statement after.statements, order = List.push sql after.order }
+                                    )
+
+                            Err _ ->
+                                Task.succeed ( result, after )
+
+
+numbered : String -> Result String { sql : String, names : List String }
+numbered sql =
+    if hasZero sql then
+        Err "there is a zero character in the statement"
+
+    else
+        Names.numbered sql
+
+
+{-| Forgets the oldest statement if there are too many.
+-}
+makeRoom : Session -> ( Bytes, Session )
+makeRoom session =
+    if Dict.size session.statements < most then
+        ( Bytes.empty, session )
+
+    else
+        case session.order of
+            oldest :: _ ->
+                forget oldest session
+
+            [] ->
+                ( Bytes.empty, session )
+
+
+{-| A statement that is prepared no more, and how to say so.
+-}
+forget : String -> Session -> ( Bytes, Session )
+forget sql session =
+    case Dict.get sql session.statements of
+        Just { name } ->
+            ( message "C" [ Bytes.fromString "S", zero name ]
+            , { session | statements = Dict.remove sql session.statements, order = List.filter (\other -> other /= sql) session.order }
+            )
+
+        Nothing ->
+            ( Bytes.empty, session )
+
+
+described : Message -> Statement -> Result Trouble Statement
+described heard statement =
+    case heard.kind of
+        't' ->
+            Ok
+                { statement
+                    | types =
+                        List.map (\i -> int32At (heard.from + 2 + 4 * i) heard.bytes)
+                            (List.range 0 (int16At heard.from heard.bytes - 1))
+                }
+
+        'T' ->
+            Ok { statement | header = Rows.headerOf (Rows.columnsOf (int16At heard.from heard.bytes) (heard.from + 2) heard.bytes []) }
+
+        _ ->
+            Ok statement
+
+
+{-| Puts the values into a statement, as the portal of this name.
+-}
+bound : String -> Statement -> List ( String, Value ) -> Result String Bytes
+bound portal statement fields =
+    do
+        values <- Values.chosen statement.names fields
+        parts <- encoded values statement.types []
+        Ok
+            (message "B"
+                (List.concat
+                    [ [ zero portal, zero statement.name, int16 0, int16 (List.length values) ]
+                    , parts
+                    , [ int16 0 ]
+                    ]
+                )
+            )
+
+
+encoded : List Value -> List Int -> List Bytes -> Result String (List Bytes)
+encoded values types done =
+    case ( values, types ) of
+        ( value :: otherValues, oid :: otherTypes ) ->
+            case Values.text oid value of
+                Ok (Just text) ->
+                    let
+                        bytes =
+                            Bytes.fromString text
+                    in
+                    encoded otherValues otherTypes (done |> List.push (int32 (Bytes.width bytes)) |> List.push bytes)
+
+                Ok Nothing ->
+                    encoded otherValues otherTypes (List.push (int32 -1) done)
+
+                Err why ->
+                    Err why
+
+        _ ->
+            Ok done
+
+
+{-| At most so many rows of a portal; 0 is all.
+-}
+run : String -> Int -> Bytes
+run portal count =
+    message "E" [ zero portal, int32 count ]
+
+
+answered : Decode a => Header -> Message -> Answer a -> Result Trouble (Answer a)
+answered header heard answer =
+    case heard.kind of
+        'D' ->
+            case Codec.decode (Rows.row header heard.bytes (heard.from + 2)) of
+                Ok a ->
+                    Ok { answer | rows = List.push a answer.rows }
+
+                Err why ->
+                    Err (Unread (Codec.problemToString why))
+
+        'C' ->
+            Ok { answer | tag = tagged heard }
+
+        _ ->
+            Ok answer
+
+
+nothing : Answer a
+nothing =
+    { rows = [], tag = "" }
+
+
+{-| Runs a statement and reads all its rows.
+-}
+rows : Decode a => String -> List ( String, Value ) -> Session -> Task Trouble ( Result Trouble (Answer a), Session )
+rows =
+    rowsUpTo 0
+
+
+{-| Runs a statement and reads its first row, if there is any.
+-}
+firstRow : Decode a => String -> List ( String, Value ) -> Session -> Task Trouble ( Result Trouble (Answer a), Session )
+firstRow =
+    rowsUpTo 1
+
+
+rowsUpTo : Decode a => Int -> String -> List ( String, Value ) -> Session -> Task Trouble ( Result Trouble (Answer a), Session )
+rowsUpTo count sql fields =
+    again sql
+        (\statement ->
+            bound "" statement fields
+                |> Result.map (\binding session -> talk (Bytes.concat [ binding, run "" count, syncing ]) nothing (answered statement.header) session)
+        )
+
+
+{-| Prepares a statement and does something with it. If it is out of date, as after a change of its tables, it has not been run: it is prepared
+anew, and tried once more unless a transaction has failed by it.
+-}
+again : String -> (Statement -> Result String (Session -> Task Trouble ( Result Trouble b, Session ))) -> Session -> Task Trouble ( Result Trouble b, Session )
+again sql use session =
+    do
+        ( result, before ) <- tried sql use session
+        case result of
+            Err (Told fields) ->
+                if isStale fields then
+                    let
+                        ( closing, clean ) =
+                            forget sql before
+                    in
+                    do
+                        ( _, after ) <- talk (Bytes.append closing syncing) () (\_ _ -> Ok ()) clean
+                        if after.status == 'I' then
+                            tried sql use after
+
+                        else
+                            Task.succeed ( result, after )
+
+                else
+                    Task.succeed ( result, before )
+
+            _ ->
+                Task.succeed ( result, before )
+
+
+tried : String -> (Statement -> Result String (Session -> Task Trouble ( Result Trouble b, Session ))) -> Session -> Task Trouble ( Result Trouble b, Session )
+tried sql use session =
+    do
+        ( made, after ) <- prepared sql session
+        case Result.andThen (use >> Result.mapError Unfit) made of
+            Ok go ->
+                go after
+
+            Err trouble ->
+                Task.succeed ( Err trouble, after )
+
+
+isStale : Dict Char String -> Bool
+isStale fields =
+    Dict.get 'C' fields == Just "26000" || (Dict.get 'C' fields == Just "0A000" && Dict.get 'R' fields == Just "RevalidateCachedQuery")
+
+
+
+-- ROWS IN PIECES
+
+
+{-| A statement that the server stopped at some row of.
+-}
+type alias Portal =
+    { portal : String, header : Header }
+
+
+{-| Some rows, and the portal with the others if there may be any.
+-}
+type Batch a
+    = More (List a) Portal
+    | Last (List a)
+
+
+size : Int
+size =
+    500
+
+
+{-| The first rows of a statement. This only works in a transaction, as a portal ends with it.
+-}
+startBatches : Decode a => String -> List ( String, Value ) -> Session -> Task Trouble ( Result Trouble (Batch a), Session )
+startBatches sql fields session =
+    let
+        portal =
+            "rows" ++ String.fromInt session.made
+    in
+    again sql
+        (\statement ->
+            bound portal statement fields
+                |> Result.map (\binding ready -> talk (Bytes.concat [ binding, run portal size, syncing ]) emptyBatch (pieced statement.header) ready |> Task.map (batchOf portal statement.header))
+        )
+        { session | made = session.made + 1 }
+
+
+batch : Decode a => Portal -> Session -> Task Trouble ( Result Trouble (Batch a), Session )
+batch { portal, header } session =
+    talk (Bytes.append (run portal size) syncing) emptyBatch (pieced header) session |> Task.map (batchOf portal header)
+
+
+type alias Piece a =
+    { found : List a, others : Bool }
+
+
+emptyBatch : Piece a
+emptyBatch =
+    { found = [], others = False }
+
+
+pieced : Decode a => Header -> Message -> Piece a -> Result Trouble (Piece a)
+pieced header heard piece =
+    case heard.kind of
+        'D' ->
+            case Codec.decode (Rows.row header heard.bytes (heard.from + 2)) of
+                Ok a ->
+                    Ok { piece | found = List.push a piece.found }
+
+                Err why ->
+                    Err (Unread (Codec.problemToString why))
+
+        's' ->
+            Ok { piece | others = True }
+
+        _ ->
+            Ok piece
+
+
+batchOf : String -> Header -> ( Result Trouble (Piece a), Session ) -> ( Result Trouble (Batch a), Session )
+batchOf portal header ( result, session ) =
+    ( Result.map
+        (\{ found, others } ->
+            if others then
+                More found { portal = portal, header = header }
+
+            else
+                Last found
+        )
+        result
+    , session
+    )
+
+
+closePortal : String -> Session -> Task Trouble ( Result Trouble (), Session )
+closePortal portal =
+    talk (Bytes.append (message "C" [ Bytes.fromString "P", zero portal ]) syncing) () (\_ _ -> Ok ())
+
+
+
+-- BEGINNING AND END
+
+
+{-| Connects, and hands the wire on, in TLS if the settings say so.
+-}
+dialed : Settings -> (Tcp.Connection -> Task Trouble a) -> Task Trouble a
+dialed settings use =
+    case settings.place of
+        Socket path ->
+            Tcp.connectAt path (Net.errorToString >> NotOpen) (secured "" settings use)
+
+        Host place ->
+            Tcp.connect place (Net.errorToString >> NotOpen) (secured place.host settings use)
+
+
+secured : String -> Settings -> (Tcp.Connection -> Task Trouble a) -> Tcp.Connection -> Task Trouble a
+secured host settings use wire =
+    if settings.secure then
+        do
+            send wire (Bytes.append (int32 8) (int32 80877103))
+            reply <- more wire 1 Bytes.empty
+            -- What came behind it would be from somebody in between, and pass for something said in TLS.
+            if reply == Bytes.fromString "S" then
+                Tls.secure host (Tls.errorToString >> NotOpen) use wire
+
+            else if reply == Bytes.fromString "N" then
+                Task.fail (NotOpen "the server does not speak TLS. If the network is yours, add ?sslmode=disable to its address")
+
+            else
+                Task.fail (NotOpen "this is not a PostgreSQL server")
+
+    else
+        use wire
+
+
+{-| Connects and logs in.
+-}
+open : Settings -> (Session -> Task Trouble a) -> Task Trouble a
+open settings use =
+    dialed settings
+        (\wire ->
+            do
+                send wire (startup settings)
+                rest <- admitted settings wire Bytes.empty
+                ending <- Cell.new Nothing
+                ( result, session ) <-
+                    listen
+                        { wire = wire
+                        , rest = Bytes.empty
+                        , status = 'I'
+                        , statements = Dict.empty
+                        , order = []
+                        , made = 0
+                        , key = Bytes.empty
+                        , ending = ending
+                        , used = Duration.start ()
+                        }
+                        (hear keyed rest (Ok Bytes.empty))
+                        keyed
+                key <- Task.fromResult result
+                use { session | key = key }
+        )
+
+
+keyed : Message -> Bytes -> Result Trouble Bytes
+keyed heard key =
+    if heard.kind == 'K' then
+        Ok (Bytes.slice heard.from heard.to heard.bytes)
+
+    else
+        Ok key
+
+
+startup : Settings -> Bytes
+startup { user, database, application } =
+    let
+        pairs =
+            [ "user", user, "database", database, "client_encoding", "UTF8", "DateStyle", "ISO", "TimeZone", "UTC" ]
+                ++
+                    (if application == "" then
+                        []
+
+                     else
+                        [ "application_name", application ]
+                    )
+
+        body =
+            Bytes.concat (int32 196608 :: List.map zero pairs ++ [ Bytes.fromList [ 0 ] ])
+    in
+    Bytes.append (int32 (Bytes.width body + 4)) body
+
+
+{-| The next message of a login; one about a mistake ends it.
+-}
+next : Tcp.Connection -> Bytes -> Task Trouble ( Message, Bytes )
+next wire bytes =
+    case messageAt 0 bytes of
+        Just heard ->
+            case heard.kind of
+                'E' ->
+                    Task.fail (Told (fieldsOf heard.from heard Dict.empty))
+
+                'R' ->
+                    Task.succeed ( heard, behind heard.to bytes )
+
+                'N' ->
+                    next wire (behind heard.to bytes)
+
+                'v' ->
+                    next wire (behind heard.to bytes)
+
+                _ ->
+                    Task.fail (NotOpen "this is not a PostgreSQL server")
+
+        Nothing ->
+            if Bytes.width bytes >= 5 && not (List.member (byteAt 0 bytes) [ 69, 78, 82, 118 ]) then
+                Task.fail (NotOpen "this is not a PostgreSQL server")
+
+            else
+                more wire (missing bytes) bytes |> Task.andThen (next wire)
+
+
+{-| Shows who this is, however the server asks, and gives what came behind that.
+-}
+admitted : Settings -> Tcp.Connection -> Bytes -> Task Trouble Bytes
+admitted settings wire before =
+    do
+        ( asked, rest ) <- next wire before
+        case int32At asked.from asked.bytes of
+            0 ->
+                Task.succeed rest
+
+            3 ->
+                if settings.secure then
+                    do
+                        send wire (message "p" [ zero (settings.password ()) ])
+                        admitted settings wire rest
+
+                else
+                    Task.fail (NotOpen "the server asks for the password itself, which is only sent in TLS")
+
+            10 ->
+                if List.member "SCRAM-SHA-256" (textsAt (asked.from + 4) asked) then
+                    scrammed settings wire rest
+
+                else
+                    Task.fail (NotOpen "the server knows no way to log in that is known here, such as SCRAM-SHA-256")
+
+            5 ->
+                Task.fail (NotOpen "the server asks for MD5, which is not safe: give the user a password with password_encryption = 'scram-sha-256'")
+
+            _ ->
+                Task.fail (NotOpen "the server asks for a way to log in that is not known here")
+
+
+textsAt : Int -> Message -> List String
+textsAt i heard =
+    if i >= heard.to || byteAt i heard.bytes == 0 then
+        []
+
+    else
+        let
+            ( text, end ) =
+                textAt i heard.bytes
+        in
+        text :: textsAt end heard
+
+
+scrammed : Settings -> Tcp.Connection -> Bytes -> Task Trouble Bytes
+scrammed settings wire before =
+    let
+        nonce =
+            Bytes.toBase64 (Random.bytes 18)
+
+        first =
+            Scram.clientFirst { user = "", nonce = nonce }
+
+        hello =
+            Bytes.fromString ("n,," ++ first)
+
+        content heard =
+            Bytes.toStringLossy (Bytes.slice (heard.from + 4) heard.to heard.bytes)
+
+        secret =
+            settings.password ()
+    in
+    do
+        send wire (message "p" [ zero "SCRAM-SHA-256", int32 (Bytes.width hello), hello ])
+        ( challenge, rest ) <- next wire before
+        -- It takes long on purpose, so not on a core with other work.
+        answer <- Task.compute (\_ -> Scram.prove { password = secret, nonce = nonce, first = first } (content challenge))
+        proof <- Task.fromResult (Result.mapError NotOpen answer)
+        send wire (message "p" [ Bytes.fromString proof.message ])
+        ( final, others ) <- next wire rest
+        if int32At final.from final.bytes == 12 && content final == proof.server then
+            admitted settings wire others
+
+        else
+            Task.fail (NotOpen "the server does not know the password, so it is not the one it says it is")
+
+
+{-| Asks the server to stop what a session is doing, over a connection of its own.
+-}
+cancel : Settings -> Bytes -> Task Trouble ()
+cancel settings key =
+    dialed settings
+        (\wire ->
+            do
+                send wire (Bytes.concat [ int32 (8 + Bytes.width key), int32 80877102, key ])
+                -- The server closes it when it has passed that on.
+                Stream.fold (\_ _ -> ()) () wire.input |> Task.onError (\_ -> Task.succeed ())
+        )

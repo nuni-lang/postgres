@@ -1,0 +1,581 @@
+module Postgres exposing
+    ( Config, config, withConnections, Database, withDatabase
+    , query, stream, first, execute
+    , transaction, migrate
+    , Error(..), errorToString
+    )
+
+{-| Databases of [PostgreSQL](https://www.postgresql.org).
+
+    import Postgres exposing (Database)
+
+    type alias Link =
+        { code : String, url : String, note : Maybe String, createdAt : Instant }
+
+    main : Task String ()
+    main =
+        do
+            config <-
+                Env.get "DATABASE_URL"
+                    |> Result.fromMaybe "DATABASE_URL is not set"
+                    |> Result.andThen Postgres.config
+                    |> Task.fromResult
+            Postgres.withDatabase config Postgres.errorToString <|
+                \database ->
+                    do
+                        links <- list 5 database |> Task.mapError Postgres.errorToString
+                        Task.forEach (\link -> Console.print link.url) links
+
+    list : Int -> Database -> Task Postgres.Error (List Link)
+    list owner =
+        Postgres.query "select code, url, note, created_at from links where owner = :owner" { owner = owner }
+
+
+# Databases
+
+@docs Config, config, withConnections, Database, withDatabase
+
+
+# Statements
+
+The values for a statement are a record, whose fields are the `:names` in it. They are never part of the text, so nothing in them can
+change what the statement does. A statement without values gets `{}`.
+
+A row is read as the type that the function says it gives:
+
+  - A record finds its columns by their names. `createdAt` is also `created_at`. Columns without a field are skipped, but a field without a column
+    is an error, also if it is a `Maybe`.
+  - A tuple or a list has the columns in their order.
+  - Anything else is the value of the only column, as in `select count(*) from links`.
+
+| PostgreSQL | nuni |
+| --- | --- |
+| `smallint`, `integer`, `bigint` | `Int` |
+| `real`, `double precision` | `Float` |
+| `numeric` | `Int` if it is whole and fits, `Float`, or `String` with every digit |
+| `boolean` | `Bool` |
+| `timestamptz`, `date`, `time` | `Instant`, `Date`, `Time` |
+| `bytea` | `Bytes` |
+| `json`, `jsonb` | what `Json.decode` reads |
+| an array | `List` |
+| an enum | a type without values that derives `Encode` and `Decode` |
+| `null` | `Nothing` |
+| all others, such as `text`, `uuid` and `timestamp` | `String`, as PostgreSQL writes it |
+
+A `:name` in a string, a comment or a quoted name is left alone, and so is `::int`. In a slice of an array write `a[1: n]`.
+
+@docs query, stream, first, execute
+
+
+# Several statements
+
+@docs transaction, migrate
+
+
+# Errors
+
+@docs Error, errorToString
+
+-}
+
+import Cell
+import Codec exposing (Decode, Encode)
+import Dict exposing (Dict)
+import Postgres.Pool as Pool exposing (Pool, Seat)
+import Postgres.Settings as Settings exposing (Settings)
+import Postgres.Values as Values exposing (Value)
+import Postgres.Wire as Wire exposing (Answer, Batch(..), Session, Trouble(..))
+import Stream exposing (Stream)
+import Task exposing (Task)
+
+
+
+-- DATABASES
+
+
+{-| Where a database is, and how to use it.
+-}
+type Config
+    = Config Settings
+
+
+{-| Read the address of a database, as most services give it.
+
+    Postgres.config "postgres://app:secret@db.example.com:5432/shop"
+
+What goes over a network is encrypted, and the server's certificate has to be one that the system trusts, for that host. In a network
+of your own, as in Docker, add `?sslmode=disable`. A database on this computer needs neither. A socket is `postgres:///shop?host=/run/postgresql`.
+
+-}
+config : String -> Result String Config
+config address =
+    Settings.fromString address |> Result.map Config
+
+
+{-| How many connections there may be, which is how many statements run at the same time. Without this it is 10. PostgreSQL allows 100 for
+all its programs together, unless it is told otherwise.
+-}
+withConnections : Int -> Config -> Config
+withConnections count (Config settings) =
+    Config { settings | connections = count }
+
+
+{-| An open database, or a transaction in one. All tasks may use it at once, on all cores.
+-}
+type Database
+    = Shared Pool
+    | Inside Seat Int
+
+
+{-| Connect to a database, and close all connections at the end, whatever happens. One is opened at once, so that a wrong password is found
+when the program starts, and more when they are needed.
+-}
+withDatabase : Config -> (Error -> x) -> (Database -> Task x a) -> Task x a
+withDatabase (Config settings) failure use =
+    Pool.open (errorOf "" >> failure) settings (\pool -> use (Shared pool))
+
+
+
+-- ERRORS
+
+
+{-| - `Conflict` is a rule of the tables that refused a change, by its name: something that has to be unique is there already, for example.
+  - `Mismatch` is a row that is not what the type says. If the statement was to change something, it has.
+  - `Refused` is a mistake in the statement or its values.
+  - `Repeat` is a transaction that another one got in the way of. The same one may work now.
+  - `Busy` says that no connection became free within 5 seconds.
+  - `NotConnected` says that there is no connection, and why. Nothing was done.
+  - `Lost` is a connection that ended before the answer came: nobody knows whether the statement took effect.
+  - `Failed` is all else, with [PostgreSQL's code](https://www.postgresql.org/docs/current/errcodes-appendix.html).
+
+-}
+type Error
+    = Conflict { constraint : String, reason : String }
+    | Mismatch String
+    | Refused { sql : String, reason : String }
+    | Repeat String
+    | Busy
+    | NotConnected String
+    | Lost String
+    | Failed { code : String, reason : String }
+
+
+{-| An error in words. They may have a part of the statement in them, so they are for a log and not for a visitor.
+-}
+errorToString : Error -> String
+errorToString error =
+    case error of
+        Conflict { reason } ->
+            reason
+
+        Mismatch reason ->
+            reason
+
+        Refused { sql, reason } ->
+            if sql == "" then
+                reason
+
+            else
+                reason ++ ", in: " ++ sql
+
+        Repeat reason ->
+            reason
+
+        Busy ->
+            "all connections to the database are in use"
+
+        NotConnected reason ->
+            "cannot connect to the database: " ++ reason
+
+        Lost reason ->
+            "the connection to the database was lost: " ++ reason
+
+        Failed { code, reason } ->
+            reason ++ " (" ++ code ++ ")"
+
+
+errorOf : String -> Trouble -> Error
+errorOf sql trouble =
+    case trouble of
+        Told fields ->
+            told sql fields
+
+        Unfit reason ->
+            Refused { sql = sql, reason = reason }
+
+        Unread reason ->
+            Mismatch reason
+
+        Cut reason ->
+            Lost reason
+
+        NotOpen reason ->
+            NotConnected reason
+
+        NoneFree ->
+            Busy
+
+
+{-| What the server says. The field `C` has the code, whose first two characters are its class.
+-}
+told : String -> Dict Char String -> Error
+told sql fields =
+    let
+        field name =
+            Dict.get name fields |> Maybe.withDefault ""
+
+        code =
+            field 'C'
+
+        class =
+            String.left 2 code
+
+        reason =
+            case Dict.get 'H' fields of
+                Just hint ->
+                    field 'M' ++ " (" ++ hint ++ ")"
+
+                Nothing ->
+                    field 'M'
+    in
+    if class == "23" then
+        Conflict { constraint = field 'n', reason = reason }
+
+    else if code == "0A000" && field 'R' == "RevalidateCachedQuery" then
+        Repeat "a table was changed since the statement was used before"
+
+    else if class == "42" || class == "22" || class == "0A" then
+        Refused { sql = sql, reason = reason }
+
+    else if class == "40" then
+        Repeat reason
+
+    else if class == "28" || class == "3D" || code == "53300" || code == "57P03" then
+        NotConnected reason
+
+    else if class == "57" && field 'S' == "FATAL" then
+        Lost reason
+
+    else
+        Failed { code = code, reason = reason }
+
+
+
+-- STATEMENTS
+
+
+{-| All rows of a statement. For what may be large there is `stream`.
+
+    byOwner : Int -> Database -> Task Postgres.Error (List Link)
+    byOwner owner =
+        Postgres.query "select code, url from links where owner = :owner order by code" { owner = owner }
+
+Many rows are added by one statement if it gets them as JSON:
+
+    Postgres.execute
+        """
+        insert into hits (page, at)
+        select page, at from jsonb_to_recordset(:hits) as hit(page text, at timestamptz)
+        """
+        { hits = hits }
+
+-}
+query : (Encode p, Decode a) => String -> p -> Database -> Task Error (List a)
+query sql values database =
+    answer Wire.rows sql values database |> Task.map .rows
+
+
+{-| The first row, if there is any. This is also for a change that tells of itself: `insert into … returning id`.
+-}
+first : (Encode p, Decode a) => String -> p -> Database -> Task Error (Maybe a)
+first sql values database =
+    answer Wire.firstRow sql values database |> Task.map (.rows >> List.head)
+
+
+{-| Run a statement for what it does: how many rows it inserted, updated or deleted.
+-}
+execute : Encode p => String -> p -> Database -> Task Error Int
+execute sql values database =
+    let
+        done : Task Error (Answer Ignored)
+        done =
+            answer Wire.rows sql values database
+    in
+    Task.map (.tag >> changes) done
+
+
+{-| A row that is not looked at.
+-}
+type Ignored
+    = Ignored
+
+
+instance Decode Ignored where
+    decode _ =
+        Ok Ignored
+
+
+{-| The number in `INSERT 0 5` or `UPDATE 3`. That of `SELECT 7` is of rows that are only read.
+-}
+changes : String -> Int
+changes tag =
+    case String.words tag of
+        [ "INSERT", _, count ] ->
+            String.toInt count |> Maybe.withDefault 0
+
+        [ what, count ] ->
+            if List.member what [ "UPDATE", "DELETE", "MERGE" ] then
+                String.toInt count |> Maybe.withDefault 0
+
+            else
+                0
+
+        _ ->
+            0
+
+
+answer : Encode p => (String -> List ( String, Value ) -> Session -> Task Trouble ( Result Trouble a, Session )) -> String -> p -> Database -> Task Error a
+answer run sql values database =
+    do
+        fields <- fieldsOf sql values
+        on database (run sql fields) |> Task.mapError (errorOf sql)
+
+
+fieldsOf : Encode p => String -> p -> Task Error (List ( String, Value ))
+fieldsOf sql values =
+    Values.fieldsOf values |> Result.mapError (Unfit >> errorOf sql) |> Task.fromResult
+
+
+on : Database -> (Session -> Task Trouble ( Result Trouble a, Session )) -> Task Trouble a
+on database talk =
+    case database of
+        Shared pool ->
+            Pool.borrow identity pool (\seat -> Pool.talk seat talk)
+
+        Inside seat _ ->
+            Pool.talk seat talk
+
+
+{-| The rows of a statement as a stream, for results too large for a list. The server is asked for a few hundred at a time, when they are
+needed.
+
+    export : Database -> Stream Postgres.Error Link
+    export =
+        Postgres.stream "select code, url from links order by code" {}
+
+It has a connection of its own until it ends. In a transaction it uses that of the transaction, and other statements may run between its
+rows. If a statement that changes something is run like this outside of one, the change is only kept if the stream is read to its end.
+
+-}
+stream : (Encode p, Decode a) => String -> p -> Database -> Stream Error a
+stream sql values database =
+    case database of
+        Shared pool ->
+            Stream.bracket (Pool.enter pool)
+                (Pool.leave pool)
+                (\seat ->
+                    batches sql
+                        values
+                        seat
+                        (Pool.await pool seat |> Task.andThen (\_ -> scripted seat "begin"))
+                        (committed seat)
+                )
+                |> Stream.mapError (errorOf sql)
+
+        Inside seat _ ->
+            Stream.bracket (Task.succeed seat) (\_ -> Task.succeed ()) (\_ -> batches sql values seat (Task.succeed ()) (Task.succeed ()))
+                |> Stream.mapError (errorOf sql)
+
+
+type Progress
+    = Start
+    | Rest Wire.Portal
+    | End
+
+
+batches : (Encode p, Decode a) => String -> p -> Seat -> Task Trouble () -> Task Trouble () -> Stream Trouble a
+batches sql values seat before after =
+    Stream.unfold
+        (\progress ->
+            case progress of
+                Start ->
+                    do
+                        before
+                        fields <- Values.fieldsOf values |> Result.mapError Unfit |> Task.fromResult
+                        found <- Pool.talk seat (Wire.startBatches sql fields)
+                        Task.succeed (Just (progressOf found))
+
+                Rest portal ->
+                    do
+                        found <- Pool.talk seat (Wire.batch portal)
+                        Task.succeed (Just (progressOf found))
+
+                End ->
+                    after |> Task.map (\_ -> Nothing)
+        )
+        Start
+        |> Stream.concatMap Stream.fromList
+
+
+progressOf : Batch a -> ( List a, Progress )
+progressOf found =
+    case found of
+        More rows portal ->
+            ( rows, Rest portal )
+
+        Last rows ->
+            ( rows, End )
+
+
+
+-- TRANSACTIONS
+
+
+{-| Several statements that all happen, or none. The function gets the database to use in it; if its task fails or is cancelled, all is
+undone.
+
+    move : { from : Int, to : Int, amount : Int } -> Database -> Task Postgres.Error ()
+    move { from, to, amount } =
+        Postgres.transaction identity
+            (\database ->
+                do
+                    _ <- Postgres.execute "update accounts set balance = balance - :amount where id = :id" { amount = amount, id = from } database
+                    _ <- Postgres.execute "update accounts set balance = balance + :amount where id = :id" { amount = amount, id = to } database
+                    Task.succeed ()
+            )
+
+After a statement in it has failed, PostgreSQL refuses all others. So if something may fail and the rest should go on, put that in a
+transaction of its own inside, which can be undone alone.
+
+A statement through the outer `Database` is not part of it, and needs another connection. If many wait for one so, all of them wait until some
+fail with `Busy`.
+
+-}
+transaction : (Error -> x) -> (Database -> Task x a) -> Database -> Task x a
+transaction failure use database =
+    let
+        failing =
+            Task.mapError (errorOf "" >> failure)
+    in
+    case database of
+        Shared pool ->
+            Pool.borrow (errorOf "" >> failure)
+                pool
+                (\seat ->
+                    do
+                        failing (scripted seat "begin")
+                        a <- use (Inside seat 1)
+                        failing (committed seat)
+                        Task.succeed a
+                )
+
+        Inside seat depth ->
+            let
+                name =
+                    "nuni_" ++ String.fromInt depth
+            in
+            do
+                failing (scripted seat ("savepoint " ++ name))
+                Task.bracket (Cell.new False)
+                    (\kept ->
+                        do
+                            isKept <- Cell.read kept
+                            if isKept then
+                                Task.succeed ()
+
+                            else
+                                back seat name
+                    )
+                    (\kept ->
+                        do
+                            a <- use (Inside seat (depth + 1))
+                            failing (scripted seat ("release savepoint " ++ name))
+                            Cell.update (\_ -> ( True, a )) kept
+                    )
+
+
+{-| Undoes what was done since a savepoint. If the connection is of no use any more, there is nothing to do.
+-}
+back : Seat -> String -> Task x ()
+back seat name =
+    scripted seat ("rollback to savepoint " ++ name ++ "; release savepoint " ++ name)
+        |> Task.onError (\_ -> Task.succeed ())
+
+
+scripted : Seat -> String -> Task Trouble ()
+scripted seat sql =
+    Pool.talk seat (Wire.script sql) |> Task.map (\_ -> ())
+
+
+{-| PostgreSQL answers `commit` with `ROLLBACK`, and no error, if a statement had failed.
+-}
+committed : Seat -> Task Trouble ()
+committed seat =
+    do
+        tag <- Pool.talk seat (Wire.script "commit")
+        if tag == "ROLLBACK" then
+            Task.fail
+                (Told
+                    (Dict.fromList
+                        [ ( 'C', "25P02" )
+                        , ( 'M', "the transaction was undone, because a statement in it had failed" )
+                        ]
+                    )
+                )
+
+        else
+            Task.succeed ()
+
+
+{-| Bring the tables up to date. The list is all that was ever done to them, in order: a database that has had the first three gets the
+rest, all or none.
+
+    migrate
+        [ "create table links (id bigint generated always as identity primary key, url text not null)"
+        , "alter table links add column note text; create index on links (url)"
+        ]
+
+Only ever add to its end. How many a database has had is in its table `nuni_migrations`. Several programs may start at once: one does it, and
+the others wait. What cannot be in a transaction, such as `create index concurrently`, is not for this.
+
+-}
+migrate : List String -> Database -> Task Error ()
+migrate steps =
+    transaction identity
+        (\database ->
+            let
+                run sql =
+                    on database (Wire.script sql) |> Task.map (\_ -> ()) |> Task.mapError (errorOf sql)
+
+                count =
+                    List.length steps
+            in
+            do
+                -- The number is any that no other program would think of.
+                run "select pg_advisory_xact_lock(7886310952341)"
+                run "create table if not exists nuni_migrations (number bigint primary key, at timestamptz not null default now())"
+                had <- latest database
+                if had > count then
+                    Task.fail
+                        (Failed
+                            { code = ""
+                            , reason = "the database has had " ++ String.fromInt had ++ " migrations, and this program knows " ++ String.fromInt count
+                            }
+                        )
+
+                else
+                    List.indexedMap (\i step -> ( had + i + 1, step )) (List.drop had steps)
+                        |> Task.forEach
+                            (\( number, step ) ->
+                                do
+                                    run step
+                                    _ <- execute "insert into nuni_migrations (number) values (:number)" { number = number } database
+                                    Task.succeed ()
+                            )
+        )
+
+
+latest : Database -> Task Error Int
+latest database =
+    first "select coalesce(max(number), 0) from nuni_migrations" {} database
+        |> Task.map (Maybe.withDefault 0)

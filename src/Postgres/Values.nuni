@@ -1,0 +1,287 @@
+module Postgres.Values exposing (Value(..), chosen, fieldsOf, text)
+
+{-| What a program gives a statement, and how PostgreSQL wants it written.
+-}
+
+import Bytes exposing (Bytes)
+import Codec exposing (Encode, Writer(..))
+import Json.Encode as Encode
+import Postgres.Names as Names
+
+
+type Value
+    = Null
+    | Truth Bool
+    | Whole Int
+    | Number Float
+    | Text String
+    | Many (List Value)
+    | Fields (List ( String, Value ))
+
+
+{-| The fields of a record.
+-}
+fieldsOf : Encode a => a -> Result String (List ( String, Value ))
+fieldsOf values =
+    case Codec.encode values (Tree []) of
+        Tree [ Done (Fields fields) ] ->
+            Ok fields
+
+        _ ->
+            Err "the values have to be a record, such as { id = 5 }"
+
+
+{-| The value for each name of a statement. None may be missing, and none be left.
+-}
+chosen : List String -> List ( String, Value ) -> Result String (List Value)
+chosen names fields =
+    let
+        fits name ( field, _ ) =
+            field == name || Names.bare field == Names.bare name
+
+        valueOf name =
+            case List.find (\( field, _ ) -> field == name) fields of
+                Just ( _, value ) ->
+                    Ok value
+
+                Nothing ->
+                    case List.find (fits name) fields of
+                        Just ( _, value ) ->
+                            Ok value
+
+                        Nothing ->
+                            Err ("there is no value for :" ++ name)
+
+        all left done =
+            case left of
+                [] ->
+                    Ok done
+
+                name :: rest ->
+                    case valueOf name of
+                        Ok value ->
+                            all rest (List.push value done)
+
+                        Err why ->
+                            Err why
+    in
+    case List.find (\field -> not (List.any (\name -> fits name field) names)) fields of
+        Just ( name, _ ) ->
+            Err ("the statement has no :" ++ name)
+
+        Nothing ->
+            all names []
+
+
+{-| A value as text for a parameter of this type, or `Nothing` for `null`.
+-}
+text : Int -> Value -> Result String (Maybe String)
+text oid value =
+    case value of
+        Null ->
+            Ok Nothing
+
+        _ ->
+            if isJson oid then
+                Ok (Just (Encode.encode 0 (json value)))
+
+            else
+                plain oid value |> Result.map Just
+
+
+isJson : Int -> Bool
+isJson oid =
+    oid == 114 || oid == 3802
+
+
+plain : Int -> Value -> Result String String
+plain oid value =
+    case value of
+        Null ->
+            Ok "NULL"
+
+        Truth b ->
+            Ok
+                (if b then
+                    "true"
+
+                 else
+                    "false"
+                )
+
+        Whole n ->
+            Ok (String.fromInt n)
+
+        Number x ->
+            Ok (String.fromFloat x)
+
+        Text s ->
+            if oid == 17 then
+                Bytes.fromBase64 s
+                    |> Maybe.map (\bytes -> "\\x" ++ Bytes.toHex bytes)
+                    |> Result.fromMaybe "a bytea needs Bytes, not a String"
+
+            else
+                Ok s
+
+        Many items ->
+            array oid items [] |> Result.map (\parts -> "{" ++ String.join "," parts ++ "}")
+
+        Fields _ ->
+            Ok (Encode.encode 0 (json value))
+
+
+array : Int -> List Value -> List String -> Result String (List String)
+array oid items done =
+    case items of
+        [] ->
+            Ok done
+
+        item :: rest ->
+            case element oid item of
+                Ok part ->
+                    array oid rest (List.push part done)
+
+                Err why ->
+                    Err why
+
+
+element : Int -> Value -> Result String String
+element oid item =
+    let
+        elementOid =
+            if oid == 1001 then
+                17
+
+            else if oid == 199 || oid == 3807 then
+                3802
+
+            else
+                0
+    in
+    case item of
+        Null ->
+            Ok "NULL"
+
+        Many _ ->
+            if elementOid == 3802 then
+                Ok (quoted (Encode.encode 0 (json item)))
+
+            else
+                plain oid item
+
+        _ ->
+            text elementOid item |> Result.map (Maybe.withDefault "" >> quoted)
+
+
+quoted : String -> String
+quoted s =
+    "\"" ++ (s |> String.replace "\\" "\\\\" |> String.replace "\"" "\\\"") ++ "\""
+
+
+json : Value -> Encode.Value
+json value =
+    case value of
+        Null ->
+            Encode.null
+
+        Truth b ->
+            Encode.bool b
+
+        Whole n ->
+            Encode.int n
+
+        Number x ->
+            Encode.float x
+
+        Text s ->
+            Encode.string s
+
+        Many items ->
+            Encode.list json items
+
+        Fields fields ->
+            Encode.object (List.map (\( name, field ) -> ( name, json field )) fields)
+
+
+
+-- WRITING
+
+
+{-| What is not finished, the innermost first.
+-}
+type Tree
+    = Tree (List Part)
+
+
+type Part
+    = Done Value
+    | Items (List Value)
+    | Entries (List ( String, Value ))
+    | Name String
+
+
+put : Value -> Tree -> Tree
+put value (Tree parts) =
+    case parts of
+        (Items items) :: rest ->
+            Tree (Items (List.push value items) :: rest)
+
+        (Name name) :: (Entries fields) :: rest ->
+            Tree (Entries (List.push ( name, value ) fields) :: rest)
+
+        _ ->
+            Tree (Done value :: parts)
+
+
+begin : Part -> Tree -> Tree
+begin part (Tree parts) =
+    Tree (part :: parts)
+
+
+finish : Tree -> Tree
+finish (Tree parts) =
+    case parts of
+        (Items items) :: rest ->
+            put (Many items) (Tree rest)
+
+        (Entries fields) :: rest ->
+            put (Fields fields) (Tree rest)
+
+        _ ->
+            Tree parts
+
+
+instance Writer Tree where
+    writeNull =
+        put Null
+
+    writeBool b =
+        put (Truth b)
+
+    writeInt n =
+        put (Whole n)
+
+    writeFloat x =
+        put (Number x)
+
+    writeString s =
+        put (Text s)
+
+    startList _ =
+        begin (Items [])
+
+    nextItem _ tree =
+        tree
+
+    endList =
+        finish
+
+    startObject _ =
+        begin (Entries [])
+
+    nextField _ name =
+        begin (Name name)
+
+    endObject =
+        finish

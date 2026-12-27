@@ -1,0 +1,437 @@
+module ServerTest exposing (server)
+
+{-| What needs a server: these run if `POSTGRES_TEST_URL` is the address of a database that they may change.
+-}
+
+import Bytes exposing (Bytes)
+import Codec exposing (Decode)
+import Date exposing (Date)
+import Duration
+import Env
+import Expect
+import Instant exposing (Instant)
+import Postgres exposing (Database, Error(..))
+import Stream
+import Task exposing (Task)
+import Test exposing (Test, describe, task, test)
+import Time exposing (Time)
+
+
+server : Test
+server =
+    case Env.get "POSTGRES_TEST_URL" of
+        Nothing ->
+            test "NOT RUN: POSTGRES_TEST_URL is not set" (\_ -> Expect.pass)
+
+        Just address ->
+            describe "with a server"
+                [ describe "values" (types address)
+                , describe "statements" (statements address)
+                , describe "transactions" (transactions address)
+                , describe "streams" (streams address)
+                , describe "connections" (connections address)
+                ]
+
+
+with : String -> Int -> (Database -> Task String a) -> Task String a
+with address count use =
+    do
+        config <- Postgres.config address |> Task.fromResult
+        Postgres.withDatabase (Postgres.withConnections count config) Postgres.errorToString use
+
+
+{-| Each test has a table of its own name.
+-}
+withTable : String -> Int -> String -> (Database -> Task String a) -> Task String a
+withTable address count name use =
+    with address
+        count
+        (\database ->
+            do
+                run ("drop table if exists " ++ name) database
+                run ("create table " ++ name ++ " (n bigint primary key, note text)") database
+                use database
+        )
+
+
+run : String -> Database -> Task String ()
+run sql database =
+    Postgres.execute sql {} database |> Task.map (\_ -> ()) |> said
+
+
+said : Task Error a -> Task String a
+said =
+    Task.mapError Postgres.errorToString
+
+
+type Mood
+    = Good
+    | Bad
+    deriving (Encode, Decode)
+
+
+type alias All =
+    { whole : Int
+    , float : Float
+    , yes : Bool
+    , words : String
+    , none : Maybe String
+    , at : Instant
+    , day : Date
+    , hour : Time
+    , raw : Bytes
+    , list : List Int
+    , texts : List (Maybe String)
+    , moods : List Mood
+    , mood : Mood
+    , extra : { color : String, sizes : List Int }
+    }
+
+
+types : String -> List Test
+types address =
+    let
+        all =
+            { whole = -9007199254740993
+            , float = 0.1
+            , yes = True
+            , words = "it's :x \" \\ ä 🙂\n"
+            , none = Nothing
+            , at = Instant.fromIso "2026-12-26T18:04:05.123456Z" |> Maybe.withDefault (Instant.now ())
+            , day = Date.fromUnixDays 20000
+            , hour = Time.fromIso "09:30:01.5" |> Maybe.withDefault Time.midnight
+            , raw = Bytes.fromList (List.range 0 255)
+            , list = [ 1, 2, 3 ]
+            , texts = [ Just "a,b", Nothing, Just "NULL", Just "\"\\{}" ]
+            , moods = [ Good, Bad ]
+            , mood = Bad
+            , extra = { color = "red", sizes = [ 1, 2 ] }
+            }
+
+        back : Database -> Task Error (Maybe All)
+        back =
+            Postgres.first
+                """
+                select :whole::bigint as whole, :float::float8 as float, :yes::bool as yes, :words::text as words, :none::text as none,
+                    :at::timestamptz as at, :day::date as day, :hour::time as hour, :raw::bytea as raw, :list::int[] as list,
+                    :texts::text[] as texts, :moods::mood[] as moods, :mood::mood as mood, :extra::jsonb as extra
+                """
+                all
+
+        gives : (Decode a, Eq a) => String -> String -> a -> Test
+        gives name sql expected =
+            let
+                found : Task String (Maybe a)
+                found =
+                    with address 1 (Postgres.first sql {} >> said)
+            in
+            task name (found |> Task.map (Expect.equal (Just expected)))
+
+        fails : String -> String -> Task Error (Maybe a) -> Test
+        fails name expected task_ =
+            task name (task_ |> Task.attempt |> Task.map (Result.mapError Postgres.errorToString >> Result.map (\_ -> ()) >> Expect.equal (Err expected)))
+    in
+    [ task "there and back" <|
+        with address 1 <|
+            \database ->
+                do
+                    run "drop type if exists mood" database
+                    run "create type mood as enum ('Good', 'Bad')" database
+                    found <- said (back database)
+                    Task.succeed (Expect.equal (Just all) found)
+    , gives "a tuple" "select 1, 'a', 2.5" ( 1, "a", 2.5 )
+    , gives "a sum" "select sum(x) from generate_series(1, 4) x" 10
+    , gives "every digit" "select 1.10" "1.10"
+    , gives "a zone with half an hour" "select '2026-12-26 18:00+05:30'::timestamptz" (Instant.fromIso "2026-12-26T12:30:00Z" |> Maybe.withDefault (Instant.now ()))
+    , gives "a list in one column" "select '{1,2}'::int[]" [ 1, 2 ]
+    , gives "JSON in one column" "select '{\"a\":1}'::json" { a = 1 }
+    , gives "a list of JSON" "select array['{\"a\":1}'::jsonb, null] as x" { x = [ Just { a = 1 }, Nothing ] }
+    , gives "nothing in one column" "select null::int" (if True then Nothing else Just 1)
+    , gives "a name with _" "select 1 as user_id, 2 as other" { userId = 1 }
+    , gives "a wide text" "select repeat('x', 300000)" (String.repeat 300000 "x")
+    , fails "no column" "a: there is no column of this name" <|
+        columnOf address "select 1 as b"
+    , fails "two columns" "a: more than one column has this name: give each its own with `as`" <|
+        columnOf address "select 1 as a, 2 as a"
+    , fails "a zone that is missing" "at: expected a moment, as 2026-12-26T18:04:05Z" <|
+        momentOf address
+    ]
+
+
+columnOf : String -> String -> Task Error (Maybe { a : Maybe Int })
+columnOf address sql =
+    Postgres.config address
+        |> Result.mapError NotConnected
+        |> Task.fromResult
+        |> Task.andThen (\config -> Postgres.withDatabase config identity (Postgres.first sql {}))
+
+
+momentOf : String -> Task Error (Maybe { at : Instant })
+momentOf address =
+    Postgres.config address
+        |> Result.mapError NotConnected
+        |> Task.fromResult
+        |> Task.andThen (\config -> Postgres.withDatabase config identity (Postgres.first "select '2026-12-26'::timestamp as at" {}))
+
+
+{-| All numbers in a table.
+-}
+numbers : String -> Database -> Task String (List Int)
+numbers table database =
+    Postgres.query ("select n from " ++ table ++ " order by n") {} database |> said
+
+
+insert : String -> Int -> Database -> Task Error Int
+insert table n =
+    Postgres.execute ("insert into " ++ table ++ " (n) values (:n)") { n = n }
+
+
+one : Database -> Task Error (Maybe Int)
+one =
+    Postgres.first "select 1" {}
+
+
+statements : String -> List Test
+statements address =
+    [ task "what was changed" <|
+        withTable address 1 "changed" <|
+            \database ->
+                do
+                    a <- said (Postgres.execute "insert into changed (n) select * from generate_series(1, 5)" {} database)
+                    b <- said (Postgres.execute "update changed set note = 'x' where n > 2" {} database)
+                    c <- said (Postgres.execute "select * from changed" {} database)
+                    d <- said (Postgres.execute "delete from changed" {} database)
+                    Task.succeed (Expect.equal [ 5, 3, 0, 5 ] [ a, b, c, d ])
+    , task "a conflict has a name, and the connection goes on" <|
+        withTable address 1 "conflict" <|
+            \database ->
+                do
+                    _ <- said (insert "conflict" 1 database)
+                    again <- Task.attempt (insert "conflict" 1 database)
+                    after <- numbers "conflict" database
+                    Task.succeed
+                        (Expect.equal ( Just "conflict_pkey", [ 1 ] )
+                            ( case again of
+                                Err (Conflict { constraint }) ->
+                                    Just constraint
+
+                                _ ->
+                                    Nothing
+                            , after
+                            )
+                        )
+    , task "many statements, prepared and forgotten" <|
+        with address 1 <|
+            \database ->
+                do
+                    Task.forEach (\n -> run ("select " ++ String.fromInt (modBy 300 n)) database) (List.range 1 700)
+                    kept <- said (countOf "select count(*) from pg_prepared_statements" database)
+                    Task.succeed (Expect.equal (Just 256) kept)
+    , task "a table that changed" <|
+        withTable address 1 "altered" <|
+            \database ->
+                do
+                    _ <- said (insert "altered" 1 database)
+                    before <- said (Postgres.query "select * from altered" {} database)
+                    run "alter table altered add column more int default 7" database
+                    after <- said (Postgres.query "select * from altered" {} database)
+                    Task.succeed (Expect.equal ( [ { n = 1 } ], [ { n = 1, more = 7 } ] ) ( before, after ))
+    , task "copy is refused" <|
+        withTable address 1 "copied" <|
+            \database ->
+                do
+                    result <- Task.attempt (Postgres.execute "copy copied from stdin" {} database)
+                    after <- said (one database)
+                    Task.succeed (Expect.equal ( Nothing, Just 1 ) ( Result.toMaybe result, after ))
+    ]
+
+
+countOf : String -> Database -> Task Error (Maybe Int)
+countOf sql =
+    Postgres.first sql {}
+
+
+transactions : String -> List Test
+transactions address =
+    let
+        undone name table use expected =
+            task name <|
+                withTable address 1 table <|
+                    \database ->
+                        do
+                            _ <- Task.attempt (use database)
+                            left <- numbers table database
+                            Task.succeed (Expect.equal expected left)
+    in
+    [ undone "kept" "t_kept" (Postgres.transaction identity (insert "t_kept" 1)) [ 1 ]
+    , undone "a failure" "t_failed" (Postgres.transaction identity (\inner -> insert "t_failed" 1 inner |> Task.andThen (\_ -> Task.fail Busy))) []
+    , undone "a cancelled one" "t_cancelled" (Postgres.transaction identity (\inner -> insert "t_cancelled" 1 inner |> Task.andThen (\_ -> Task.sleep (Duration.seconds 20))) >> Task.timeout (Duration.milliseconds 100)) []
+    , undone "one inside" "t_inside"
+        (Postgres.transaction identity
+            (\outer ->
+                do
+                    _ <- insert "t_inside" 1 outer
+                    _ <- Task.attempt (Postgres.transaction identity (\inner -> insert "t_inside" 2 inner |> Task.andThen (\_ -> insert "t_inside" 1 inner)) outer)
+                    _ <- Postgres.transaction identity (insert "t_inside" 3) outer
+                    insert "t_inside" 4 outer
+            )
+        ) [ 1, 3, 4 ]
+    , undone "one inside that is cancelled" "t_nested"
+        (Postgres.transaction identity
+            (\outer ->
+                do
+                    _ <- insert "t_nested" 1 outer
+                    _ <- Postgres.transaction identity (\inner -> insert "t_nested" 2 inner |> Task.andThen (\_ -> Task.sleep (Duration.seconds 20))) outer |> Task.timeout (Duration.milliseconds 100)
+                    insert "t_nested" 3 outer
+            )
+        ) [ 1, 3 ]
+    , task "a failure that was passed over" <|
+        withTable address 1 "t_over" <|
+            \database ->
+                do
+                    result <- Postgres.transaction identity (\inner -> insert "t_over" 1 inner |> Task.andThen (\_ -> Task.attempt (insert "t_over" 1 inner))) database |> Task.attempt
+                    left <- numbers "t_over" database
+                    Task.succeed
+                        (Expect.equal ( True, [] )
+                            ( case result of
+                                Err (Failed { code }) ->
+                                    code == "25P02"
+
+                                _ ->
+                                    False
+                            , left
+                            )
+                        )
+    , task "tables brought up to date, by several at once" <|
+        with address 4 <|
+            \database ->
+                let
+                    first =
+                        [ "create table m_a (n int); create table m_b (n int)" ]
+                in
+                do
+                    run "drop table if exists nuni_migrations, m_a, m_b" database
+                    said (Postgres.migrate first database)
+                    _ <- said (Task.concurrent (List.repeat 4 (Postgres.migrate (first ++ [ "alter table m_a add column x int", "insert into m_a values (1, 2)" ]) database)))
+                    bad <- Task.attempt (Postgres.migrate (first ++ [ "", "", "nonsense" ]) database)
+                    old <- Task.attempt (Postgres.migrate first database)
+                    rows <- said (Postgres.query "select x from m_a" {} database)
+                    Task.succeed (Expect.equal ( [ 2 ], Nothing, Nothing ) ( rows, Result.toMaybe bad, Result.toMaybe old ))
+    ]
+
+
+series : Int -> Database -> Stream.Stream Error Int
+series count =
+    Postgres.stream "select * from generate_series(1, :count)" { count = count }
+
+
+streams : String -> List Test
+streams address =
+    [ task "many rows" <|
+        with address 1 (series 12345 >> Stream.fold (+) 0 >> said >> Task.map (Expect.equal 76205685))
+    , task "exactly one piece, and none" <|
+        with address 1 <|
+            \database ->
+                do
+                    a <- said (Stream.toList (series 500 database))
+                    b <- said (Stream.toList (series 0 database))
+                    Task.succeed (Expect.equal ( 500, 0 ) ( List.length a, List.length b ))
+    , task "one that is not read to its end gives its connection back" <|
+        with address 1 <|
+            \database ->
+                do
+                    some <- said (Stream.toList (Stream.take 3 (series 100000 database)))
+                    after <- said (one database)
+                    Task.succeed (Expect.equal ( [ 1, 2, 3 ], Just 1 ) ( some, after ))
+    , task "in a transaction, with others between" <|
+        withTable address 1 "s_between" <|
+            \database ->
+                do
+                    said (Postgres.transaction identity (\inner -> series 1200 inner |> Stream.forEach (\n -> insert "s_between" n inner |> Task.map (\_ -> ()))) database)
+                    left <- numbers "s_between" database
+                    Task.succeed (Expect.equal 1200 (List.length left))
+    , task "a mistake in the middle" <|
+        with address 1 <|
+            \database ->
+                do
+                    result <- Postgres.stream "select 10 / (700 - x) from generate_series(1, 1000) x" {} database |> Stream.fold (+) 0 |> Task.attempt
+                    after <- said (one database)
+                    Task.succeed (Expect.equal ( Nothing, Just 1 ) ( Result.toMaybe result, after ))
+    ]
+
+
+connections : String -> List Test
+connections address =
+    let
+        slow : Float -> Database -> Task Error (Maybe Int)
+        slow seconds =
+            Postgres.first "select 1 from pg_sleep(:seconds)" { seconds = seconds }
+    in
+    [ task "more tasks than connections" <|
+        with address 3 <|
+            \database ->
+                do
+                    all <- said (Task.concurrent (List.map (\n -> Postgres.first "select :n::int from pg_sleep(0.001)" { n = n } database) (List.range 1 300)))
+                    Task.succeed (Expect.equal (List.map Just (List.range 1 300)) all)
+    , task "a wrong password" <|
+        do
+            result <- Task.attempt (with (String.replace "@127" "x@127" address) 1 (one >> said))
+            Task.succeed (Expect.equal (Err True) (Result.mapError (String.contains "password authentication failed") result))
+    , task "no server" <|
+        do
+            result <- Task.attempt (with "postgres://a@127.0.0.1:1/x" 1 (one >> said))
+            Task.succeed (Expect.equal (Err True) (Result.mapError (String.startsWith "cannot connect to the database: ") result))
+    , task "a cancelled statement stops on the server" <|
+        with address 2 <|
+            \database ->
+                do
+                    result <- said (Task.timeout (Duration.milliseconds 200) (slow 1234 database))
+                    Task.sleep (Duration.milliseconds 300)
+                    others <- said (countOf "select count(*) from pg_stat_activity where query like '%pg_sleep($1)%' and state = 'active' and pid <> pg_backend_pid()" database)
+                    after <- said (Task.concurrent [ one database, one database, one database ])
+                    Task.succeed (Expect.equal ( Nothing, Just 0, [ Just 1, Just 1, Just 1 ] ) ( result, others, after ))
+    , task "who waits too long is told, and who is cancelled in the line leaves it" <|
+        with address 1 <|
+            \database ->
+                do
+                    results <-
+                        Task.concurrent
+                            [ Task.attempt (slow 6 database)
+                            , Task.sleep (Duration.milliseconds 100) |> Task.andThen (\_ -> Task.attempt (one database))
+                            , Task.sleep (Duration.milliseconds 100) |> Task.andThen (\_ -> Task.timeout (Duration.milliseconds 100) (one database) |> Task.map (Maybe.withDefault (Just 0)) |> Task.attempt)
+                            ]
+                    after <- said (one database)
+                    Task.succeed (Expect.equal ( [ Ok (Just 1), Err Busy, Ok (Just 0) ], Just 1 ) ( results, after ))
+    , task "connections that the server closed are replaced" <|
+        with address 3 <|
+            \database ->
+                do
+                    _ <- said (Task.concurrent [ slow 0.1 database, slow 0.1 database, slow 0.1 database ])
+                    Task.sleep (Duration.milliseconds 5200)
+                    with address 1 (run "select pg_terminate_backend(pid) from pg_stat_activity where usename = current_user and pid <> pg_backend_pid() and state = 'idle' and query like '%pg_sleep($1)%'")
+                    after <- said (Task.concurrent (List.repeat 9 (one database)))
+                    Task.succeed (Expect.equal (List.repeat 9 (Just 1)) after)
+    , task "one that ends in the middle of a statement" <|
+        with address 2 <|
+            \database ->
+                do
+                    results <-
+                        Task.concurrent
+                            [ Task.attempt (Postgres.first "select 1 as ended from pg_sleep(30)" {} database)
+                            , do
+                                Task.sleep (Duration.milliseconds 200)
+                                Task.attempt (countOf "select count(pg_terminate_backend(pid)) from pg_stat_activity where query like '%as ended%' and pid <> pg_backend_pid()" database)
+                            ]
+                    after <- said (Task.concurrent [ one database, one database ])
+                    Task.succeed (Expect.equal ( [ True, False ], [ Just 1, Just 1 ] ) ( List.map isLost results, after ))
+    ]
+
+
+isLost : Result Error a -> Bool
+isLost result =
+    case result of
+        Err (Lost _) ->
+            True
+
+        _ ->
+            False
