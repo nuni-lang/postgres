@@ -1,0 +1,335 @@
+module Postgres.News exposing (News, listen, open)
+
+{-| Notifications of the server, over one connection for all who listen, however many they are.
+
+A task of the database's, its keeper, has that connection: it opens it when somebody listens, tells the server which channels are wanted, and closes
+it when nobody has listened for a while. If it breaks, all who listen are told, as some notifications may be lost.
+-}
+
+import Cell exposing (Cell)
+import Dict exposing (Dict)
+import Duration exposing (Duration)
+import Postgres.Settings exposing (Settings)
+import Postgres.Wire as Wire exposing (Note, Session, Trouble(..))
+import Set exposing (Set)
+import Stream exposing (Stream)
+import Task exposing (Task)
+
+
+type News
+    = News (Cell Listeners)
+
+
+{-| Who listens to each channel, by a number.
+-}
+type alias Listeners =
+    { made : Int, channels : Dict String (Dict Int Ear) }
+
+
+type alias Ear =
+    Cell Told
+
+
+{-| What one was told and has not taken yet, the last first, with its size in memory, about; and why nothing follows.
+-}
+type alias Told =
+    { notes : List String, size : Int, end : Maybe Trouble }
+
+
+{-| How much may wait for one that listens, in bytes. The others do not wait for it.
+-}
+most : Int
+most =
+    4000000
+
+
+{-| How often the server is asked whether it is still there: a connection may break without a word.
+-}
+pause : Duration
+pause =
+    Duration.seconds 30
+
+
+patience : Duration
+patience =
+    Duration.seconds 5
+
+
+open : Settings -> (News -> Task x a) -> Task x a
+open settings use =
+    do
+        listeners <- Cell.new { made = 0, channels = Dict.empty }
+        Task.race (use (News listeners)) [ keep settings listeners ]
+
+
+
+-- LISTENING
+
+
+listen : News -> String -> Stream Trouble String
+listen (News listeners) channel =
+    Stream.bracket (enter listeners channel)
+        (\( number, _ ) -> leave listeners channel number)
+        (\( _, ear ) -> Stream.unfold (\_ -> taken ear) () |> Stream.concatMap Stream.fromList)
+
+
+enter : Cell Listeners -> String -> Task x ( Int, Ear )
+enter listeners channel =
+    do
+        ear <- Cell.new { notes = [], size = 0, end = refusal channel }
+        number <-
+            Cell.update
+                (\before ->
+                    let
+                        others =
+                            Dict.get channel before.channels |> Maybe.withDefault Dict.empty
+                    in
+                    ( { made = before.made + 1
+                      , channels =
+                            if refusal channel == Nothing then
+                                Dict.insert channel (Dict.insert before.made ear others) before.channels
+
+                            else
+                                before.channels
+                      }
+                    , before.made
+                    )
+                )
+                listeners
+        Task.succeed ( number, ear )
+
+
+{-| PostgreSQL cuts a longer name off, and nothing would ever come.
+-}
+refusal : String -> Maybe Trouble
+refusal channel =
+    if channel == "" || Wire.width channel > 63 || Wire.hasZero channel then
+        Just (Unfit "the name of a channel has 1 to 63 bytes")
+
+    else
+        Nothing
+
+
+leave : Cell Listeners -> String -> Int -> Task x ()
+leave listeners channel number =
+    Cell.update
+        (\before ->
+            case Dict.get channel before.channels of
+                Just ears ->
+                    let
+                        others =
+                            Dict.remove number ears
+                    in
+                    ( { before
+                        | channels =
+                            if Dict.isEmpty others then
+                                Dict.remove channel before.channels
+
+                            else
+                                Dict.insert channel others before.channels
+                      }
+                    , ()
+                    )
+
+                Nothing ->
+                    ( before, () )
+        )
+        listeners
+
+
+{-| All that one was told, once that is something.
+-}
+taken : Ear -> Task Trouble (Maybe ( List String, () ))
+taken ear =
+    do
+        result <-
+            Cell.wait
+                (\told ->
+                    case ( told.notes, told.end ) of
+                        ( [], Nothing ) ->
+                            Nothing
+
+                        ( [], Just trouble ) ->
+                            Just ( told, Err trouble )
+
+                        ( notes, _ ) ->
+                            Just ( { told | notes = [], size = 0 }, Ok (List.reverse notes) )
+                )
+                ear
+        notes <- Task.fromResult result
+        Task.succeed (Just ( notes, () ))
+
+
+tell : Note -> Ear -> Task x ()
+tell note =
+    Cell.update
+        (\told ->
+            if told.end /= Nothing then
+                ( told, () )
+
+            else if told.size > most then
+                ( { told | end = Just (Cut "notifications came faster than the program took them") }, () )
+
+            else
+                ( { told | notes = note.text :: told.notes, size = told.size + note.size + 64 }, () )
+        )
+
+
+end : Trouble -> Ear -> Task x ()
+end trouble =
+    Cell.update
+        (\told ->
+            if told.end == Nothing then
+                ( { told | end = Just trouble }, () )
+
+            else
+                ( told, () )
+        )
+
+
+
+-- THE KEEPER
+
+
+keep : Settings -> Cell Listeners -> Task x a
+keep settings listeners =
+    do
+        Cell.wait
+            (\now ->
+                if Dict.isEmpty now.channels then
+                    Nothing
+
+                else
+                    Just ( now, () )
+            )
+            listeners
+        result <- Task.attempt (Wire.open settings (attend listeners))
+        case result of
+            Ok _ ->
+                Task.succeed ()
+
+            Err trouble ->
+                do
+                    all <- Cell.update (\before -> ( { before | channels = Dict.empty }, before.channels )) listeners
+                    Dict.values all |> List.concatMap Dict.values |> Task.forEach (end trouble)
+        keep settings listeners
+
+
+{-| One task hears what the server says, and another tells it what is wanted.
+-}
+attend : Cell Listeners -> Session -> Task Trouble ()
+attend listeners session =
+    do
+        answers <- Cell.new 0
+        Task.race
+            (request listeners session answers Set.empty)
+            [ Wire.follow
+                (\notes complete ->
+                    do
+                        pass listeners notes
+                        if complete then
+                            Cell.update (\n -> ( n + 1, () )) answers
+
+                        else
+                            Task.succeed ()
+                )
+                session
+            ]
+
+
+pass : Cell Listeners -> List Note -> Task x ()
+pass listeners notes =
+    if List.isEmpty notes then
+        Task.succeed ()
+
+    else
+        do
+            { channels } <- Cell.read listeners
+            Task.forEach
+                (\note ->
+                    Dict.get note.channel channels
+                        |> Maybe.map Dict.values
+                        |> Maybe.withDefault []
+                        |> Task.forEach (tell note)
+                )
+                notes
+
+
+{-| Keeps the server's channels, `known`, the same as those that somebody listens to. It ends if there are none for a while.
+-}
+request : Cell Listeners -> Session -> Cell Int -> Set String -> Task Trouble ()
+request listeners session answers known =
+    do
+        change <- Task.timeout pause (Cell.wait (changeFrom known) listeners)
+        case change of
+            Just { wanted, sql } ->
+                do
+                    answered answers (Wire.say sql session)
+                    request listeners session answers wanted
+
+            Nothing ->
+                if Set.isEmpty known then
+                    Task.succeed ()
+
+                else
+                    do
+                        answered answers (Wire.ping session)
+                        request listeners session answers known
+
+
+changeFrom : Set String -> Listeners -> Maybe ( Listeners, { wanted : Set String, sql : String } )
+changeFrom known now =
+    let
+        added =
+            Dict.keys now.channels |> List.filter (\channel -> not (Set.member channel known))
+
+        removed =
+            Set.toList known |> List.filter (\channel -> not (Dict.member channel now.channels))
+    in
+    if List.isEmpty added && List.isEmpty removed then
+        Nothing
+
+    else
+        Just
+            ( now
+            , { wanted = Set.fromList (Dict.keys now.channels)
+              , sql =
+                    (List.map (\channel -> "listen " ++ quoted channel) added
+                        ++ List.map (\channel -> "unlisten " ++ quoted channel) removed
+                    )
+                        |> String.join "; "
+              }
+            )
+
+
+quoted : String -> String
+quoted name =
+    "\"" ++ String.replace "\"" "\"\"" name ++ "\""
+
+
+{-| Says something, and waits until the server has answered.
+-}
+answered : Cell Int -> Task Trouble () -> Task Trouble ()
+answered answers saying =
+    do
+        before <- Cell.read answers
+        result <-
+            Task.timeout patience
+                (do
+                    saying
+                    Cell.wait
+                        (\n ->
+                            if n > before then
+                                Just ( n, () )
+
+                            else
+                                Nothing
+                        )
+                        answers
+                )
+        case result of
+            Just _ ->
+                Task.succeed ()
+
+            Nothing ->
+                Task.fail (Cut "the server did not answer within 5 seconds")

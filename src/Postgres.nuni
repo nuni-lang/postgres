@@ -2,6 +2,7 @@ module Postgres exposing
     ( Config, config, withConnections, Database, withDatabase
     , query, stream, first, execute
     , transaction, migrate
+    , listen
     , Error(..), errorToString
     )
 
@@ -72,6 +73,11 @@ A `:name` in a string, a comment or a quoted name is left alone, and so is `::in
 @docs transaction, migrate
 
 
+# Notifications
+
+@docs listen
+
+
 # Errors
 
 @docs Error, errorToString
@@ -81,6 +87,7 @@ A `:name` in a string, a comment or a quoted name is left alone, and so is `::in
 import Cell
 import Codec exposing (Decode, Encode)
 import Dict exposing (Dict)
+import Postgres.News as News exposing (News)
 import Postgres.Pool as Pool exposing (Pool, Seat)
 import Postgres.Settings as Settings exposing (Settings)
 import Postgres.Values as Values exposing (Value)
@@ -113,7 +120,7 @@ config address =
 
 
 {-| How many connections there may be, which is how many statements run at the same time. Without this it is 10. PostgreSQL allows 100 for
-all its programs together, unless it is told otherwise.
+all its programs together, unless it is told otherwise. `listen` takes one more, for all who listen together.
 -}
 withConnections : Int -> Config -> Config
 withConnections count (Config settings) =
@@ -123,8 +130,8 @@ withConnections count (Config settings) =
 {-| An open database, or a transaction in one. All tasks may use it at once, on all cores.
 -}
 type Database
-    = Shared Pool
-    | Inside Seat Int
+    = Shared News Pool
+    | Inside News Seat Int
 
 
 {-| Connect to a database, and close all connections at the end, whatever happens. One is opened at once, so that a wrong password is found
@@ -132,7 +139,7 @@ when the program starts, and more when they are needed.
 -}
 withDatabase : Config -> (Error -> x) -> (Database -> Task x a) -> Task x a
 withDatabase (Config settings) failure use =
-    Pool.open (errorOf "" >> failure) settings (\pool -> use (Shared pool))
+    Pool.open (errorOf "" >> failure) settings (\pool -> News.open settings (\news -> use (Shared news pool)))
 
 
 
@@ -349,10 +356,10 @@ fieldsOf sql values =
 on : Database -> (Session -> Task Trouble ( Result Trouble a, Session )) -> Task Trouble a
 on database talk =
     case database of
-        Shared pool ->
+        Shared _ pool ->
             Pool.borrow identity pool (\seat -> Pool.talk seat talk)
 
-        Inside seat _ ->
+        Inside _ seat _ ->
             Pool.talk seat talk
 
 
@@ -370,7 +377,7 @@ rows. If a statement that changes something is run like this outside of one, the
 stream : (Encode p, Decode a) => String -> p -> Database -> Stream Error a
 stream sql values database =
     case database of
-        Shared pool ->
+        Shared _ pool ->
             Stream.bracket (Pool.enter pool)
                 (Pool.leave pool)
                 (\seat ->
@@ -382,7 +389,7 @@ stream sql values database =
                 )
                 |> Stream.mapError (errorOf sql)
 
-        Inside seat _ ->
+        Inside _ seat _ ->
             Stream.bracket (Task.succeed seat) (\_ -> Task.succeed ()) (\_ -> batches sql values seat (Task.succeed ()) (Task.succeed ()))
                 |> Stream.mapError (errorOf sql)
 
@@ -458,18 +465,18 @@ transaction failure use database =
             Task.mapError (errorOf "" >> failure)
     in
     case database of
-        Shared pool ->
+        Shared news pool ->
             Pool.borrow (errorOf "" >> failure)
                 pool
                 (\seat ->
                     do
                         failing (scripted seat "begin")
-                        a <- use (Inside seat 1)
+                        a <- use (Inside news seat 1)
                         failing (committed seat)
                         Task.succeed a
                 )
 
-        Inside seat depth ->
+        Inside news seat depth ->
             let
                 name =
                     "nuni_" ++ String.fromInt depth
@@ -488,7 +495,7 @@ transaction failure use database =
                     )
                     (\kept ->
                         do
-                            a <- use (Inside seat (depth + 1))
+                            a <- use (Inside news seat (depth + 1))
                             failing (scripted seat ("release savepoint " ++ name))
                             Cell.update (\_ -> ( True, a )) kept
                     )
@@ -579,3 +586,40 @@ latest : Database -> Task Error Int
 latest database =
     first "select coalesce(max(number), 0) from nuni_migrations" {} database
         |> Task.map (Maybe.withDefault 0)
+
+
+
+-- NOTIFICATIONS
+
+
+{-| What is sent to a channel from now on, by any program that uses the database. The stream goes on until it is closed or fails.
+
+    follow : Database -> Task Postgres.Error ()
+    follow database =
+        Postgres.listen "orders" database
+            |> Stream.forEach (\id -> Console.print ("a new order: " ++ id))
+
+To send something, which takes effect when its transaction ends:
+
+    Postgres.execute "select pg_notify('orders', :id)" { id = id } database
+
+The server keeps nothing for those who do not listen: what was sent before the stream began, or while a connection was broken, is lost. In that
+case it fails with `Lost`. So a notification is best a hint to look at the tables, and what is important is in those. If the program takes them
+much slower than they come, it fails with `Lost` too.
+
+Any number of tasks may listen; they share one connection, which is not one of `withConnections`. It is not part of a transaction. A channel's
+name is taken as it is, where `listen Orders` in SQL means `orders`. PgBouncer has to give each client a connection of its own for this.
+
+-}
+listen : String -> Database -> Stream Error String
+listen channel database =
+    let
+        news =
+            case database of
+                Shared shared _ ->
+                    shared
+
+                Inside shared _ _ ->
+                    shared
+    in
+    News.listen news channel |> Stream.mapError (errorOf ("listen " ++ channel))

@@ -1,6 +1,7 @@
 module Postgres.Wire exposing
-    ( Answer, Ending(..), Portal, Session, Statement, Trouble(..)
+    ( Answer, Ending(..), Note, Portal, Session, Statement, Trouble(..)
     , Batch(..), batch, cancel, closePortal, firstRow, open, rows, script, startBatches, sync
+    , follow, hasZero, late, ping, say, width
     , Heard(..), hear, heardFrom
     )
 
@@ -22,6 +23,7 @@ import Postgres.Rows as Rows exposing (Header)
 import Postgres.Scram as Scram
 import Postgres.Settings exposing (Place(..), Settings)
 import Postgres.Values as Values exposing (Value)
+import Queue
 import Random
 import Sink
 import Stream
@@ -369,6 +371,80 @@ script sql session =
 hasZero : String -> Bool
 hasZero =
     String.contains "\u{0000}"
+
+
+
+-- NOTIFICATIONS
+
+
+{-| A notification, and how many bytes it has.
+-}
+type alias Note =
+    { channel : String, text : String, size : Int }
+
+
+{-| Hears all that the server says, until the connection ends. The function gets the notifications, and whether an answer ended with them.
+-}
+follow : (List Note -> Bool -> Task Trouble ()) -> Session -> Task Trouble a
+follow use session =
+    followFrom use session.wire session.rest
+
+
+followFrom : (List Note -> Bool -> Task Trouble ()) -> Tcp.Connection -> Bytes -> Task Trouble a
+followFrom use wire bytes =
+    case hear noted bytes (Ok []) of
+        Ready result _ rest ->
+            do
+                notes <- Task.fromResult result
+                use notes True
+                followFrom use wire rest
+
+        Waits result rest ->
+            do
+                notes <- Task.fromResult result
+                use notes False
+                longer <- more wire (missing rest) rest
+                followFrom use wire longer
+
+        Stuck trouble ->
+            Task.fail trouble
+
+
+noted : Message -> List Note -> Result Trouble (List Note)
+noted heard notes =
+    if heard.kind == 'A' then
+        let
+            ( channel, from ) =
+                textAt (heard.from + 4) heard.bytes
+
+            ( text, _ ) =
+                textAt from heard.bytes
+        in
+        Ok (List.push { channel = channel, text = text, size = heard.to - heard.from } notes)
+
+    else
+        Ok notes
+
+
+{-| Runs a text of statements. What the server says to it is for `follow`.
+-}
+say : String -> Session -> Task Trouble ()
+say sql session =
+    send session.wire (message "Q" [ zero sql ])
+
+
+{-| Has the server say something, if it is still there.
+-}
+ping : Session -> Task Trouble ()
+ping session =
+    send session.wire syncing
+
+
+{-| How many bytes a text has.
+-}
+width : String -> Int
+width text =
+    Bytes.width (Bytes.fromString text)
 
 
 
@@ -749,10 +825,45 @@ secured host settings use wire =
         use wire
 
 
-{-| Connects and logs in.
+{-| Connects and logs in, for which there are 5 seconds, and closes the connection when the task ends.
 -}
 open : Settings -> (Session -> Task Trouble a) -> Task Trouble a
 open settings use =
+    do
+        opened <- Cell.new False
+        Task.race
+            (loggedIn settings
+                (\session ->
+                    do
+                        Cell.update (\_ -> ( True, () )) opened
+                        use session
+                )
+            )
+            [ do
+                Task.sleep (Duration.seconds 5)
+                isOpen <- Cell.read opened
+                if isOpen then
+                    forever
+
+                else
+                    Task.fail late
+            ]
+
+
+late : Trouble
+late =
+    NotOpen "the server did not answer within 5 seconds"
+
+
+forever : Task x a
+forever =
+    do
+        never <- Queue.new 1
+        Queue.take never
+
+
+loggedIn : Settings -> (Session -> Task Trouble a) -> Task Trouble a
+loggedIn settings use =
     dialed settings
         (\wire ->
             do

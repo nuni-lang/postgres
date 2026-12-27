@@ -11,11 +11,9 @@ there may be. A keeper opens one when it is asked to, gives it to the line, and 
 -}
 
 import Cell exposing (Cell)
-import Dict
 import Duration exposing (Duration)
 import Postgres.Settings exposing (Settings)
 import Postgres.Wire as Wire exposing (Ending(..), Session, Trouble(..))
-import Queue
 import Task exposing (Task)
 
 
@@ -310,15 +308,10 @@ await ((Pool { line }) as pool) seat =
                 do
                     { ready } <- Cell.read line
                     if ready == 0 then
-                        Task.fail late
+                        Task.fail Wire.late
 
                     else
                         Task.fail NoneFree
-
-
-late : Trouble
-late =
-    NotOpen "the server did not answer within 5 seconds"
 
 
 over : Trouble
@@ -492,44 +485,23 @@ keep settings ((Pool { wanted }) as pool) =
 -}
 connection : Settings -> Pool -> Task Trouble ()
 connection settings ((Pool { line }) as pool) =
-    do
-        opened <- Cell.new False
-        Task.race
-            (Wire.open settings
-                (\session ->
-                    do
-                        Cell.update (\_ -> ( True, () )) opened
-                        Cell.update (\before -> ( { before | ready = before.ready + 1 }, () )) line
-                        give pool session
-                        how <- Cell.wait (Maybe.map (\wish -> ( Just wish, wish ))) session.ending
-                        Cell.update (\before -> ( { before | ready = before.ready - 1 }, () )) line
-                        -- The connection is closed after this, so that the server cannot have given its number to another.
-                        case how of
-                            Cancel ->
-                                Task.timeout patience (Wire.cancel settings session.key)
-                                    |> Task.attempt
-                                    |> Task.map (\_ -> ())
+    Wire.open settings
+        (\session ->
+            do
+                Cell.update (\before -> ( { before | ready = before.ready + 1 }, () )) line
+                give pool session
+                how <- Cell.wait (Maybe.map (\wish -> ( Just wish, wish ))) session.ending
+                Cell.update (\before -> ( { before | ready = before.ready - 1 }, () )) line
+                -- The connection is closed after this, so that the server cannot have given its number to another.
+                case how of
+                    Cancel ->
+                        Task.timeout patience (Wire.cancel settings session.key)
+                            |> Task.attempt
+                            |> Task.map (\_ -> ())
 
-                            Close ->
-                                Task.succeed ()
-                )
-            )
-            [ do
-                Task.sleep patience
-                isOpen <- Cell.read opened
-                if isOpen then
-                    forever
-
-                else
-                    Task.fail late
-            ]
-
-
-forever : Task x a
-forever =
-    do
-        never <- Queue.new 1
-        Queue.take never
+                    Close ->
+                        Task.succeed ()
+        )
 
 
 {-| If somebody waits, another is opened in its place.

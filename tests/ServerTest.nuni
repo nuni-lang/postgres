@@ -30,6 +30,7 @@ server =
                 , describe "transactions" (transactions address)
                 , describe "streams" (streams address)
                 , describe "connections" (connections address)
+                , describe "notifications" (notifications address)
                 ]
 
 
@@ -435,3 +436,163 @@ isLost result =
 
         _ ->
             False
+
+
+{-| Sends something once the server knows that somebody listens to the channel.
+-}
+tellAll : String -> List String -> Database -> Task Error ()
+tellAll channel texts database =
+    do
+        ready <-
+            Postgres.first "select count(*) from pg_stat_activity where position(:said in query) > 0 and query like 'listen%'"
+                { said = "\"" ++ String.replace "\"" "\"\"" channel ++ "\"" }
+                database
+        if ready == Just 0 then
+            do
+                Task.sleep (Duration.milliseconds 20)
+                tellAll channel texts database
+
+        else
+            Postgres.execute "select pg_notify(:channel, text) from jsonb_array_elements_text(:texts::jsonb) with ordinality as x(text, n) order by n" { channel = channel, texts = texts } database
+                |> Task.map (\_ -> ())
+
+
+{-| The server shows only the last statement of a connection, so `tellAll` cannot see two channels that begin together, nor
+anything new in a transaction.
+-}
+tellLater : String -> List String -> Database -> Task Error ()
+tellLater channel texts database =
+    do
+        Task.sleep (Duration.milliseconds 300)
+        Postgres.execute "select pg_notify(:channel, text) from jsonb_array_elements_text(:texts::jsonb) as x(text)" { channel = channel, texts = texts } database
+            |> Task.map (\_ -> ())
+
+
+{-| The first so many of a channel, while something else is done.
+-}
+hears : Int -> String -> (Database -> Task Error ()) -> Database -> Task Error (List String)
+hears count channel other database =
+    do
+        heard <-
+            Task.concurrent
+                [ Postgres.listen channel database |> Stream.take count |> Stream.toList
+                , other database |> Task.map (\_ -> [])
+                ]
+        Task.succeed (List.concat heard)
+
+
+notifications : String -> List Test
+notifications address =
+    let
+        texts =
+            [ "a", "", "it's \"ä\" 🙂", String.repeat 7999 "x" ]
+    in
+    [ task "in their order, with one connection for the others" <|
+        with address 1 (hears 4 "n_order" (tellAll "n_order" texts) >> said >> Task.map (Expect.equal texts))
+    , task "a name with capitals and quotes" <|
+        with address 1 (hears 1 "N \"o\"; drop" (tellAll "N \"o\"; drop" [ "x" ]) >> said >> Task.map (Expect.equal [ "x" ]))
+    , task "a name that is too long" <|
+        with address 1 <|
+            \database ->
+                do
+                    result <- Postgres.listen (String.repeat 32 "ä") database |> Stream.toList |> Task.attempt
+                    Task.succeed
+                        (Expect.equal True
+                            (case result of
+                                Err (Refused _) ->
+                                    True
+
+                                _ ->
+                                    False
+                            )
+                        )
+    , task "many who listen share one connection" <|
+        with address 2 <|
+            \database ->
+                do
+                    all <-
+                        said <|
+                            Task.concurrent
+                                [ Task.concurrent (List.repeat 200 (Postgres.listen "n_many" database |> Stream.take 2 |> Stream.toList))
+                                , do
+                                    tellAll "n_many" [] database
+                                    Task.sleep (Duration.milliseconds 200)
+                                    open <- countOf "select count(*) from pg_stat_activity where query like 'listen \"n_many\"%'" database
+                                    tellAll "n_many" [ "1", "2" ] database
+                                    Task.succeed [ [ Debug.toString open ] ]
+                                ]
+                    Task.succeed (Expect.equal [ List.repeat 200 [ "1", "2" ], [ [ "Just 1" ] ] ] all)
+    , task "each channel for itself, and one after the other" <|
+        with address 2 <|
+            \database ->
+                do
+                    both <- said (Task.concurrent [ hears 1 "n_a" (tellLater "n_a" [ "a" ]) database, hears 1 "n_b" (tellLater "n_b" [ "b" ]) database ])
+                    again <- said (hears 1 "n_c" (tellAll "n_c" [ "c" ]) database)
+                    Task.succeed (Expect.equal [ [ "a" ], [ "b" ], [ "c" ] ] (List.push again both))
+    , task "many at once" <|
+        with address 1 <|
+            \database ->
+                do
+                    all <- said (hears 20000 "n_flood" (tellAll "n_flood" (List.map String.fromInt (List.range 1 20000))) database)
+                    Task.succeed (Expect.equal True (all == List.map String.fromInt (List.range 1 20000)))
+    , task "who is too slow is told, and the others go on" <|
+        with address 1 <|
+            \database ->
+                let
+                    large =
+                        List.map (\n -> String.fromInt n ++ String.repeat 7000 "x") (List.range 1 1500)
+                in
+                do
+                    results <-
+                        Task.concurrent
+                            [ Postgres.listen "n_slow" database
+                                |> Stream.forEach (\_ -> Task.sleep (Duration.milliseconds 2))
+                                |> Task.attempt
+                                |> Task.map isLost
+                            , hears 1500 "n_slow" (tellAll "n_slow" large) database |> Task.attempt |> Task.map (\all -> all == Ok large)
+                            ]
+                    Task.succeed (Expect.equal [ True, True ] results)
+    , task "in a transaction: only what is kept" <|
+        with address 2 <|
+            \database ->
+                let
+                    send text =
+                        Postgres.transaction identity
+                            (\inner ->
+                                do
+                                    tellLater "n_kept" [ text ] inner
+                                    if text == "no" then
+                                        Task.fail Busy
+
+                                    else
+                                        Task.succeed ()
+                            )
+                            database
+                in
+                do
+                    heard <-
+                        said <|
+                            hears 1
+                                "n_kept"
+                                (\_ ->
+                                    do
+                                        _ <- Task.attempt (send "no")
+                                        send "yes"
+                                )
+                                database
+                    Task.succeed (Expect.equal [ "yes" ] heard)
+    , task "a connection that ends, and another after it" <|
+        with address 1 <|
+            \database ->
+                do
+                    results <-
+                        Task.concurrent
+                            [ Postgres.listen "n_ended" database |> Stream.toList |> Task.attempt |> Task.map isLost
+                            , do
+                                _ <- Task.attempt (tellAll "n_ended" [] database)
+                                _ <- Task.attempt (countOf "select count(pg_terminate_backend(pid)) from pg_stat_activity where query like 'listen \"n_ended\"%'" database)
+                                Task.succeed True
+                            ]
+                    after <- said (hears 1 "n_after" (tellAll "n_after" [ "x" ]) database)
+                    Task.succeed (Expect.equal ( [ True, True ], [ "x" ] ) ( results, after ))
+    ]
