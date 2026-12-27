@@ -2,7 +2,7 @@ module Postgres exposing
     ( Config, config, withConnections, Database, withDatabase
     , query, stream, first, execute
     , transaction, migrate
-    , listen
+    , listen, watch
     , Error(..), errorToString
     )
 
@@ -75,7 +75,7 @@ A `:name` in a string, a comment or a quoted name is left alone, and so is `::in
 
 # Notifications
 
-@docs listen
+@docs listen, watch
 
 
 # Errors
@@ -604,7 +604,7 @@ To send something, which takes effect when its transaction ends:
     Postgres.execute "select pg_notify('orders', :id)" { id = id } database
 
 The server keeps nothing for those who do not listen: what was sent before the stream began, or while a connection was broken, is lost. In that
-case it fails with `Lost`. So a notification is best a hint to look at the tables, and what is important is in those. If the program takes them
+case it fails with `Lost`. To show how things are and follow them, use `watch`. So a notification is best a hint to look at the tables, and what is important is in those. If the program takes them
 much slower than they come, it fails with `Lost` too.
 
 Any number of tasks may listen; they share one connection, which is not one of `withConnections`. It is not part of a transaction. A channel's
@@ -613,13 +613,38 @@ name is taken as it is, where `listen Orders` in SQL means `orders`. PgBouncer h
 -}
 listen : String -> Database -> Stream Error String
 listen channel database =
-    let
-        news =
-            case database of
-                Shared shared _ ->
-                    shared
+    News.listen (newsOf database) channel |> Stream.mapError (errorOf ("listen " ++ channel))
 
-                Inside shared _ _ ->
-                    shared
-    in
-    News.listen news channel |> Stream.mapError (errorOf ("listen " ++ channel))
+
+newsOf : Database -> News
+newsOf database =
+    case database of
+        Shared news _ ->
+            news
+
+        Inside news _ _ ->
+            news
+
+
+{-| What a task finds in the database, now and again after each notification of a channel: for a page that shows how things are, and stays right.
+
+    type alias Order =
+        { id : Int, item : String }
+
+    openOrders : Database -> Task Postgres.Error (List Order)
+    openOrders =
+        Postgres.query "select id, item from orders where not done order by id" {}
+
+    live : Database -> Stream Postgres.Error (List Order)
+    live =
+        Postgres.watch "orders" openOrders
+
+The task runs for the first time when the server is sure to tell of what follows, so nothing is missed in between. The text of the notifications does not
+matter. However many come while it runs, or before the next value is asked for, it runs once more after them.
+
+If the task fails, so does the stream, and with `Lost` if the connection breaks. To go on then, watch again: that begins with how things are.
+
+-}
+watch : String -> (Database -> Task Error a) -> Database -> Stream Error a
+watch channel load database =
+    News.watch (newsOf database) channel (errorOf ("listen " ++ channel)) (load database)

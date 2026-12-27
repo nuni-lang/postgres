@@ -43,6 +43,7 @@ list owner =
 - **`Postgres.stream`** reads results of any size in little memory.
 - **`Postgres.transaction`** does all or nothing, also in each other, and `Postgres.migrate` brings the tables up to date.
 - **`Postgres.listen`** is a stream of the notifications of a channel. All who listen share one connection.
+  **`Postgres.watch`** gives what a query finds, now and again after each notification: for a page that stays right.
 - **Connections are shared** by all tasks on all cores, checked, and replaced when they break. A statement whose task is cancelled is stopped on the
   server too.
 - **TLS is the default** over a network, and the certificate is always checked. In a network of your own, as in Docker, add `?sslmode=disable` to

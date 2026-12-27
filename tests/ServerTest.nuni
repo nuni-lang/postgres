@@ -4,6 +4,7 @@ module ServerTest exposing (server)
 -}
 
 import Bytes exposing (Bytes)
+import Cell
 import Codec exposing (Decode)
 import Date exposing (Date)
 import Duration
@@ -438,23 +439,34 @@ isLost result =
             False
 
 
-{-| Sends something once the server knows that somebody listens to the channel.
+{-| Sends something once the server knows that somebody listens to the channel, for which there are 10 seconds.
 -}
 tellAll : String -> List String -> Database -> Task Error ()
 tellAll channel texts database =
     do
-        ready <-
-            Postgres.first "select count(*) from pg_stat_activity where position(:said in query) > 0 and query like 'listen%'"
-                { said = "\"" ++ String.replace "\"" "\"\"" channel ++ "\"" }
-                database
-        if ready == Just 0 then
-            do
-                Task.sleep (Duration.milliseconds 20)
-                tellAll channel texts database
+        ready <- Task.timeout (Duration.seconds 10) (listened channel database)
+        if ready == Nothing then
+            Task.fail (NotConnected ("nobody listens to " ++ channel))
 
         else
             Postgres.execute "select pg_notify(:channel, text) from jsonb_array_elements_text(:texts::jsonb) with ordinality as x(text, n) order by n" { channel = channel, texts = texts } database
                 |> Task.map (\_ -> ())
+
+
+listened : String -> Database -> Task Error ()
+listened channel database =
+    do
+        count <-
+            Postgres.first "select count(*) from pg_stat_activity where position(:said in query) > 0 and query like 'listen%'"
+                { said = "\"" ++ String.replace "\"" "\"\"" channel ++ "\"" }
+                database
+        if count == Just 0 then
+            do
+                Task.sleep (Duration.milliseconds 20)
+                listened channel database
+
+        else
+            Task.succeed ()
 
 
 {-| The server shows only the last statement of a connection, so `tellAll` cannot see two channels that begin together, nor
@@ -595,4 +607,68 @@ notifications address =
                             ]
                     after <- said (hears 1 "n_after" (tellAll "n_after" [ "x" ]) database)
                     Task.succeed (Expect.equal ( [ True, True ], [ "x" ] ) ( results, after ))
+    , task "watching misses nothing between the first look and the next" <|
+        withTable address 3 "w_gap" <|
+            \database ->
+                let
+                    add n =
+                        Postgres.transaction identity
+                            (\inner ->
+                                do
+                                    _ <- insert "w_gap" n inner
+                                    _ <- Postgres.execute "select pg_notify('w_gap', '')" {} inner
+                                    Task.succeed ()
+                            )
+                            database
+
+                    seen =
+                        Postgres.watch "w_gap" (countOf "select count(*) from w_gap") database
+                            |> Stream.filter (\count -> count == Just 100)
+                            |> Stream.take 1
+                            |> Stream.toList
+                in
+                do
+                    -- Others begin while the changes come, and each has to see the last of them.
+                    all <-
+                        said <|
+                            Task.concurrent
+                                (Task.map (\_ -> []) (Task.forEach add (List.range 1 100))
+                                    :: List.map (\n -> Task.sleep (Duration.milliseconds n) |> Task.andThen (\_ -> seen)) (List.range 0 99)
+                                )
+                    Task.succeed (Expect.equal ([] :: List.repeat 100 [ Just 100 ]) all)
+    , task "watching runs once for many notifications" <|
+        with address 2 <|
+            \database ->
+                do
+                    runs <- Cell.new 0
+                    let
+                        load _ =
+                            do
+                                n <- Cell.update (\n -> ( n + 1, n + 1 )) runs
+                                Task.sleep (Duration.milliseconds 200)
+                                Task.succeed n
+                    said <|
+                        Task.map (\_ -> ()) <|
+                            Task.concurrent
+                                [ Postgres.watch "w_once" load database |> Stream.take 2 |> Stream.toList |> Task.map (\_ -> ())
+                                , tellAll "w_once" (List.map String.fromInt (List.range 1 5000)) database
+                                ]
+                    Task.sleep (Duration.milliseconds 50)
+                    count <- Cell.read runs
+                    Task.succeed (Expect.equal 2 count)
+    , task "a failure of what is watched, and of the connection" <|
+        with address 2 <|
+            \database ->
+                do
+                    failed <- Postgres.watch "w_failed" (\_ -> Task.fail Busy) database |> Stream.toList |> Task.attempt
+                    results <-
+                        Task.concurrent
+                            [ Postgres.watch "w_ended" one database |> Stream.toList |> Task.attempt |> Task.map isLost
+                            , do
+                                _ <- Task.attempt (tellAll "w_ended" [] database)
+                                _ <- Task.attempt (countOf "select count(pg_terminate_backend(pid)) from pg_stat_activity where query like 'listen \"w_ended\"%'" database)
+                                Task.succeed True
+                            ]
+                    after <- said (Postgres.watch "w_ended" one database |> Stream.take 1 |> Stream.toList)
+                    Task.succeed (Expect.equal ( Err Busy, [ True, True ], [ Just 1 ] ) ( failed, results, after ))
     ]
