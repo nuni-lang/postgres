@@ -17,6 +17,8 @@ type Value
     | Number Float
     | Text String
     | Raw Bytes
+    -- A string that is not UTF-8.
+    | RawText Bytes
     | Many (List Value)
     | Fields (List ( String, Value ))
 
@@ -123,6 +125,13 @@ plain oid value =
             else
                 Err "Bytes are for a bytea"
 
+        RawText bytes ->
+            if oid == 17 then
+                plain oid (Raw bytes)
+
+            else
+                Err "a text has to be UTF-8, and only a bytea takes what is not"
+
         Many items ->
             array oid items [] |> Result.map (\parts -> "{" ++ String.join "," parts ++ "}")
 
@@ -199,6 +208,9 @@ json value =
         Raw bytes ->
             Json.value bytes
 
+        RawText bytes ->
+            Encode.list Encode.int (Bytes.toList bytes)
+
         Many items ->
             Encode.list json items
 
@@ -272,6 +284,9 @@ instance Writer Tree where
 
     writeBytes bytes =
         put (Raw bytes)
+
+    writeRawString bytes =
+        put (RawText bytes)
 
     startList _ =
         begin (Items [])

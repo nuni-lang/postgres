@@ -339,7 +339,7 @@ truthOf oid text =
         expected "true or false" (kindOf oid)
 
 
-{-| What `Instant` and `Bytes` read, and else what PostgreSQL wrote.
+{-| What `Instant` reads, and else what PostgreSQL wrote.
 -}
 stringOf : Int -> String -> Result Problem String
 stringOf oid text =
@@ -347,12 +347,19 @@ stringOf oid text =
         Ok (isoOf text)
 
     else if oid == 17 then
-        Bytes.fromHex (String.dropLeft 2 text)
-            |> Maybe.map Bytes.toBase64
-            |> Result.fromMaybe (Codec.problem "these bytes cannot be read: is bytea_output changed?")
+        expected "text" (kindOf oid)
 
     else
         Ok text
+
+
+bytesOf : Int -> String -> Result Problem Bytes
+bytesOf oid text =
+    if oid == 17 then
+        Bytes.fromHex (String.dropLeft 2 text) |> Result.fromMaybe (Codec.problem "these bytes cannot be read: is bytea_output changed?")
+
+    else
+        expected "bytes" (kindOf oid)
 
 
 {-| `2026-12-26 18:04:05.25+00` as RFC 3339 has it. An offset may have no minutes.
@@ -601,6 +608,9 @@ instance Reader Place where
     readString =
         single "text" stringOf readString
 
+    readBytes =
+        single "bytes" bytesOf readBytes
+
     foldItems f done place =
         case only place of
             Inside node ->
@@ -632,6 +642,14 @@ instance Reader Place where
 
             _ ->
                 expected "a record" "a single value"
+
+    oneValue place =
+        case only place of
+            Row header _ _ ->
+                Wrong ("expected one column, but this is a row of " ++ String.fromInt (List.length header.columns))
+
+            one ->
+                one
 
     findField name place =
         case place of

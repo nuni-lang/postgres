@@ -9,8 +9,11 @@ import Codec exposing (Decode)
 import Date exposing (Date)
 import Duration
 import Env
-import Expect
+import Expect exposing (Expectation)
 import Instant exposing (Instant)
+import Json
+import Json.Value as Value exposing (Value)
+import Path exposing (Path)
 import Postgres exposing (Database, Error(..))
 import Stream
 import Task exposing (Task)
@@ -26,7 +29,7 @@ server =
 
         Just address ->
             describe "with a server"
-                [ describe "values" (types address)
+                [ describe "values" (task "the shape of a row" (with address 1 shapes) :: types address)
                 , describe "statements" (statements address)
                 , describe "transactions" (transactions address)
                 , describe "streams" (streams address)
@@ -88,6 +91,48 @@ type alias All =
     , mood : Mood
     , extra : { color : String, sizes : List Int }
     }
+
+
+{-| What a row is does not depend on what is in it, and a path comes back as it was, or is refused.
+-}
+shapes : Database -> Task String Expectation
+shapes database =
+    let
+        notText =
+            Json.decode "[255]" |> Result.withDefault (Path.from "")
+    in
+    do
+        number <- Postgres.first "select 42 as answer" {} database |> said
+        document <- Postgres.first "select '[1]'::jsonb as answer" {} database |> said
+        nothing <- Postgres.first "select null::int as answer" {} database |> said
+        two <- Postgres.first "select 1 as a, 2 as b" {} database |> Task.attempt
+        paths <- Postgres.first "select :raw::bytea as raw, :json::jsonb as json" { raw = notText, json = [ notText ] } database |> said
+        refused <- Postgres.first "select :path::text" { path = notText } database |> Task.attempt
+        Task.succeed
+            (Expect.equal
+                ( [ Just (Value.Int 42), Just (Value.List [ Value.Int 1 ]), Just Value.Null ], Just { raw = notText, json = [ notText ] }, [ True, True ] )
+                ( [ number, document, nothing ], paths, [ isMismatch two, isRefused refused ] )
+            )
+
+
+isMismatch : Result Error (Maybe Value) -> Bool
+isMismatch result =
+    case result of
+        Err (Mismatch _) ->
+            True
+
+        _ ->
+            False
+
+
+isRefused : Result Error (Maybe Path) -> Bool
+isRefused result =
+    case result of
+        Err (Refused _) ->
+            True
+
+        _ ->
+            False
 
 
 types : String -> List Test
