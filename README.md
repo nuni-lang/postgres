@@ -63,4 +63,4 @@ POSTGRES_TEST_URL=postgres://app:secret@localhost/test nuni test
 
 It works with PostgreSQL 15 to 19. nuni is an alpha version, so both the language and this package may change.
 
-It is under the [MIT licence](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE), as you like.
+It is under the [MIT licence](LICENSE).
