@@ -180,10 +180,7 @@ type Error
 errorToString : Error -> String
 errorToString error =
     case error of
-        Conflict { reason } ->
-            reason
-
-        Mismatch reason ->
+        Conflict { reason } | Mismatch reason ->
             reason
 
         Refused { sql, reason } ->
@@ -717,10 +714,7 @@ listen channel database =
 newsOf : Database -> News
 newsOf database =
     case database of
-        Shared news _ ->
-            news
-
-        Inside news _ _ _ ->
+        Shared news _ | Inside news _ _ _ ->
             news
 
 

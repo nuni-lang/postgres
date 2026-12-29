@@ -934,10 +934,7 @@ next wire bytes =
                 'R' ->
                     Task.succeed ( heard, behind heard.to bytes )
 
-                'N' ->
-                    next wire (behind heard.to bytes)
-
-                'v' ->
+                'N' | 'v' ->
                     next wire (behind heard.to bytes)
 
                 _ ->

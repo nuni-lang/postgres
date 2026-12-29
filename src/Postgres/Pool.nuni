@@ -219,10 +219,7 @@ leave ((Pool { line }) as pool) seat =
             Gone _ how ending ->
                 end how ending
 
-            Failed _ ->
-                Task.succeed ()
-
-            Left ->
+            Failed _ | Left ->
                 Task.succeed ()
 
 
@@ -340,10 +337,7 @@ exchange ((Pool { line }) as pool) seat =
                 Task.forEach (\session -> end Close session.ending) alike
                 old <- Cell.update (\state -> ( Waiting, state )) seat
                 case old of
-                    Gone _ _ ending ->
-                        end Close ending
-
-                    Away _ ending ->
+                    Gone _ _ ending | Away _ ending ->
                         end Close ending
 
                     Here session ->
@@ -422,16 +416,10 @@ take me state =
         Away _ _ ->
             Nothing
 
-        Gone trouble _ _ ->
+        Gone trouble _ _ | Failed trouble ->
             Just ( state, Err trouble )
 
-        Failed trouble ->
-            Just ( state, Err trouble )
-
-        Waiting ->
-            Just ( state, Err over )
-
-        Left ->
+        Waiting | Left ->
             Just ( state, Err over )
 
 

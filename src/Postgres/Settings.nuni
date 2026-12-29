@@ -161,13 +161,7 @@ isSecure host mode =
         Just "disable" ->
             Ok False
 
-        Just "require" ->
-            Ok True
-
-        Just "verify-ca" ->
-            Ok True
-
-        Just "verify-full" ->
+        Just "require" | Just "verify-ca" | Just "verify-full" ->
             Ok True
 
         Just other ->
