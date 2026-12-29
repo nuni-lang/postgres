@@ -1,4 +1,4 @@
-# Runs the tests with the oldest PostgreSQL that is supported and the newest. nuni is built from its master, as this uses what is not released yet.
+# Tests this package with the nuni of its master, as this may use what is not released yet.
 name: CI
 
 on:
@@ -14,9 +14,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # The oldest that is supported, and the newest.
         postgres: [15, 19]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      POSTGRES_TEST_URL: postgres://app:secret@127.0.0.1:5432/shop
     services:
       postgres:
         image: postgres:${{ matrix.postgres }}
@@ -30,17 +33,5 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with: { path: postgres }
-      - uses: actions/checkout@v7
-        with: { repository: nuni-lang/nuni, path: nuni }
-      - name: Build nuni
-        working-directory: nuni
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc libssl-dev tzdata
-          tools/fetch-nuni.sh "$RUNNER_TEMP/before"
-          "$RUNNER_TEMP/before/nuni" build --release
-      - name: Test
-        working-directory: postgres
-        env:
-          POSTGRES_TEST_URL: postgres://app:secret@127.0.0.1:5432/shop
-        run: ../nuni/.nuni/Main test
+      - uses: nuni-lang/nuni/.github/actions/package@master
+        with: { name: postgres }
